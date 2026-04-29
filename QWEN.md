@@ -179,6 +179,7 @@ python scripts/check_ai_assets.py
 ### 硬规则
 - 遵循目录边界：后端 → `src/`、`data_provider/`、`api/`、`bot/`；前端 → `apps/dsa-web/`；桌面端 → `apps/dsa-desktop/`
 - 未确认不执行 `git commit` / `git tag` / `git push`
+- **本仓库为本地 fork，禁止向任何远程仓库推送 (`git push`)，无需提醒用户配置 remote**
 - commit message 使用英文，不加 `Co-Authored-By`
 - 不写死密钥、账号、路径、模型名、端口或环境差异逻辑
 - 优先复用现有模块，不新增平行实现
