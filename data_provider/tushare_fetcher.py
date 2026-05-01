@@ -17,7 +17,9 @@ TushareFetcher - 备用数据源 1 (Priority 2)
 import json as _json
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Optional, Tuple, List, Dict, Any
 
@@ -140,9 +142,11 @@ class TushareFetcher(BaseFetcher):
         self.rate_limit_per_minute = rate_limit_per_minute
         self._call_count = 0  # 当前分钟内的调用次数
         self._minute_start: Optional[float] = None  # 当前计数周期开始时间
+        self._rate_limit_lock = threading.Lock()  # 线程安全锁 (for batch parallel fetches)
         self._api: Optional[object] = None  # Tushare API 实例
         self.date_list: Optional[List[str]] = None  # 交易日列表缓存（倒序，最新日期在前）
         self._date_list_end: Optional[str] = None  # 缓存对应的截止日期，用于跨日刷新
+        self._etf_index_cache: Dict[str, Tuple[str, str, str]] = {}  # ETF→指数映射缓存
 
         # 尝试初始化 API
         self._init_api()
@@ -214,45 +218,46 @@ class TushareFetcher(BaseFetcher):
 
     def _check_rate_limit(self) -> None:
         """
-        检查并执行速率限制
-        
+        检查并执行速率限制（线程安全）
+
         流控策略：
         1. 检查是否进入新的一分钟
         2. 如果是，重置计数器
         3. 如果当前分钟调用次数超过限制，强制休眠
         """
-        current_time = time.time()
-        
-        # 检查是否需要重置计数器（新的一分钟）
-        if self._minute_start is None:
-            self._minute_start = current_time
-            self._call_count = 0
-        elif current_time - self._minute_start >= 60:
-            # 已经过了一分钟，重置计数器
-            self._minute_start = current_time
-            self._call_count = 0
-            logger.debug("速率限制计数器已重置")
-        
-        # 检查是否超过配额
-        if self._call_count >= self.rate_limit_per_minute:
-            # 计算需要等待的时间（到下一分钟）
-            elapsed = current_time - self._minute_start
-            sleep_time = max(0, 60 - elapsed) + 1  # +1 秒缓冲
-            
-            logger.warning(
-                f"Tushare 达到速率限制 ({self._call_count}/{self.rate_limit_per_minute} 次/分钟)，"
-                f"等待 {sleep_time:.1f} 秒..."
-            )
-            
-            time.sleep(sleep_time)
-            
-            # 重置计数器
-            self._minute_start = time.time()
-            self._call_count = 0
-        
-        # 增加调用计数
-        self._call_count += 1
-        logger.debug(f"Tushare 当前分钟调用次数: {self._call_count}/{self.rate_limit_per_minute}")
+        with self._rate_limit_lock:
+            current_time = time.time()
+
+            # 检查是否需要重置计数器（新的一分钟）
+            if self._minute_start is None:
+                self._minute_start = current_time
+                self._call_count = 0
+            elif current_time - self._minute_start >= 60:
+                # 已经过了一分钟，重置计数器
+                self._minute_start = current_time
+                self._call_count = 0
+                logger.debug("速率限制计数器已重置")
+
+            # 检查是否超过配额
+            if self._call_count >= self.rate_limit_per_minute:
+                # 计算需要等待的时间（到下一分钟）
+                elapsed = current_time - self._minute_start
+                sleep_time = max(0, 60 - elapsed) + 1  # +1 秒缓冲
+
+                logger.warning(
+                    f"Tushare 达到速率限制 ({self._call_count}/{self.rate_limit_per_minute} 次/分钟)，"
+                    f"等待 {sleep_time:.1f} 秒..."
+                )
+
+                time.sleep(sleep_time)
+
+                # 重置计数器
+                self._minute_start = time.time()
+                self._call_count = 0
+
+            # 增加调用计数
+            self._call_count += 1
+            logger.debug(f"Tushare 当前分钟调用次数: {self._call_count}/{self.rate_limit_per_minute}")
 
     def _call_api_with_rate_limit(self, method_name: str, **kwargs) -> pd.DataFrame:
         """统一通过速率限制包装 Tushare API 调用。"""
@@ -1251,6 +1256,238 @@ class TushareFetcher(BaseFetcher):
             "70成本-高": round(cost_70_high, 4),
             "70集中度": round(concentration_70/100, 4)
         }
+
+    # ═══════════════════════════════════════════════════════════════
+    # ETF / Index valuation methods (P0)
+    # ═══════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _pad_hk_code(code: str) -> str:
+        """港股代码补零: '0700.HK' → '00700.HK'"""
+        if '.HK' in code:
+            num = code.replace('.HK', '')
+            return num.zfill(5) + '.HK'
+        return code
+
+    @staticmethod
+    def _classify_stock_market(ts_code: str) -> str:
+        """分类股票市场: A / HK / UNKNOWN"""
+        if ts_code.endswith('.HK'):
+            return 'HK'
+        if any(ts_code.endswith(s) for s in ('.SH', '.SZ', '.BJ')):
+            return 'A'
+        return 'UNKNOWN'
+
+    def resolve_etf_index(self, etf_code: str) -> Optional[Tuple[str, str, str]]:
+        """
+        Resolve ETF code to underlying index via etf_basic API.
+
+        Returns: (index_code, index_name, etf_type) or None
+        Example: resolve_etf_index('510050') → ('000016.SH', '上证50', '指数基金')
+        """
+        if self._api is None:
+            return None
+
+        ts_code = self._convert_stock_code(etf_code)
+        cache_key = ts_code
+        if cache_key in self._etf_index_cache:
+            return self._etf_index_cache[cache_key]
+
+        try:
+            self._check_rate_limit()
+            df = self._api.etf_basic(ts_code=ts_code)
+            if df is not None and len(df) > 0:
+                row = df.iloc[0]
+                idx_code = row.get('index_code', '')
+                idx_name = row.get('index_name', '')
+                etf_type = row.get('etf_type', '')
+                if idx_code:
+                    result = (idx_code, idx_name, etf_type)
+                    self._etf_index_cache[cache_key] = result
+                    logger.info(f"[ETF估值] {etf_code} → {idx_code} ({idx_name})")
+                    return result
+        except Exception as e:
+            logger.warning(f"[ETF估值] resolve_etf_index 失败 {etf_code}: {e}")
+
+        return None
+
+    def get_index_weights(self, index_code: str) -> Optional[pd.DataFrame]:
+        """
+        Fetch all historical weight snapshots for an index via index_weight API.
+
+        Returns DataFrame with columns: ts_code, trade_date, weight, w, w_pct, is_hk
+        HK codes are padded to 5-digit format.
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            df = self._api.index_weight(index_code=index_code)
+            if df is None or len(df) == 0:
+                logger.warning(f"[ETF估值] index_weight 返回空: {index_code}")
+                return None
+
+            df = df.rename(columns={'con_code': 'ts_code'})
+            df['w_pct'] = df['weight']
+            df['w'] = df['w_pct'] / 100.0
+
+            df['is_hk'] = df['ts_code'].apply(lambda c: c.endswith('.HK'))
+            df.loc[df['is_hk'], 'ts_code'] = df.loc[df['is_hk'], 'ts_code'].apply(self._pad_hk_code)
+
+            logger.info(f"[ETF估值] {index_code}: {len(df)}条权重记录, "
+                        f"{df['trade_date'].nunique()}个快照, "
+                        f"{df['ts_code'].nunique()}只成分股")
+            return df
+        except Exception as e:
+            logger.warning(f"[ETF估值] get_index_weights 失败 {index_code}: {e}")
+            return None
+
+    def get_stock_daily_basic(
+        self, ts_code: str, start_date: str, end_date: str
+    ) -> Optional[pd.DataFrame]:
+        """
+        Fetch daily_basic data for a single stock.
+
+        Fields: ts_code, trade_date, pe_ttm, pb, ps_ttm, total_mv, close
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            df = self._api.daily_basic(
+                ts_code=ts_code,
+                start_date=start_date,
+                end_date=end_date,
+                fields='ts_code,trade_date,pe_ttm,pb,ps_ttm,total_mv,close',
+            )
+            return df
+        except Exception as e:
+            logger.debug(f"[ETF估值] daily_basic 失败 {ts_code}: {e}")
+            return None
+
+    def get_stock_income(self, ts_code: str) -> Optional[pd.DataFrame]:
+        """
+        Fetch income statement for a single A-share stock.
+
+        Fields: ts_code, end_date, n_income, total_revenue
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            df = self._api.income(ts_code=ts_code)
+            return df
+        except Exception as e:
+            logger.debug(f"[ETF估值] income 失败 {ts_code}: {e}")
+            return None
+
+    def get_stock_balancesheet(self, ts_code: str) -> Optional[pd.DataFrame]:
+        """
+        Fetch balance sheet for a single stock.
+
+        Fields: ts_code, end_date, total_hldr_eqy_exc_min_int
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            df = self._api.balancesheet(ts_code=ts_code)
+            return df
+        except Exception as e:
+            logger.debug(f"[ETF估值] balancesheet 失败 {ts_code}: {e}")
+            return None
+
+    def batch_get_stock_daily_basic(
+        self,
+        ts_codes: List[str],
+        start_date: str,
+        end_date: str,
+        max_workers: int = 8,
+    ) -> pd.DataFrame:
+        """Thread-parallel daily_basic fetch with rate limiting."""
+        if self._api is None or not ts_codes:
+            return pd.DataFrame()
+
+        results: List[pd.DataFrame] = []
+        success_count = [0]
+        lock = threading.Lock()
+
+        def _fetch_one(code: str) -> None:
+            df = self.get_stock_daily_basic(code, start_date, end_date)
+            if df is not None and len(df) > 0:
+                with lock:
+                    results.append(df)
+                    success_count[0] += 1
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(ts_codes))) as executor:
+            futures = {executor.submit(_fetch_one, c): c for c in ts_codes}
+            done = 0
+            for future in as_completed(futures):
+                done += 1
+                if done % 20 == 0 or done == len(ts_codes):
+                    logger.debug(f"[ETF估值] daily_basic {done}/{len(ts_codes)} ({success_count[0]}成功)")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    def batch_get_stock_income(
+        self, ts_codes: List[str], max_workers: int = 8
+    ) -> pd.DataFrame:
+        """Thread-parallel income fetch."""
+        if self._api is None or not ts_codes:
+            return pd.DataFrame()
+
+        results: List[pd.DataFrame] = []
+        success_count = [0]
+        lock = threading.Lock()
+
+        def _fetch_one(code: str) -> None:
+            df = self.get_stock_income(code)
+            if df is not None and len(df) > 0:
+                with lock:
+                    results.append(df)
+                    success_count[0] += 1
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(ts_codes))) as executor:
+            futures = {executor.submit(_fetch_one, c): c for c in ts_codes}
+            done = 0
+            for future in as_completed(futures):
+                done += 1
+                if done % 20 == 0 or done == len(ts_codes):
+                    logger.debug(f"[ETF估值] income {done}/{len(ts_codes)} ({success_count[0]}成功)")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    def batch_get_stock_balancesheet(
+        self, ts_codes: List[str], max_workers: int = 8
+    ) -> pd.DataFrame:
+        """Thread-parallel balancesheet fetch."""
+        if self._api is None or not ts_codes:
+            return pd.DataFrame()
+
+        results: List[pd.DataFrame] = []
+        success_count = [0]
+        lock = threading.Lock()
+
+        def _fetch_one(code: str) -> None:
+            df = self.get_stock_balancesheet(code)
+            if df is not None and len(df) > 0:
+                with lock:
+                    results.append(df)
+                    success_count[0] += 1
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(ts_codes))) as executor:
+            futures = {executor.submit(_fetch_one, c): c for c in ts_codes}
+            done = 0
+            for future in as_completed(futures):
+                done += 1
+                if done % 20 == 0 or done == len(ts_codes):
+                    logger.debug(f"[ETF估值] balancesheet {done}/{len(ts_codes)} ({success_count[0]}成功)")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
 
 
 

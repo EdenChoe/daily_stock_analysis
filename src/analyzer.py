@@ -1581,7 +1581,51 @@ class GeminiAnalyzer:
 | TTM 股息率 | {ttm_yield} | 公式：近12个月每股现金分红 / 当前价格 × 100% |
 | TTM 分红事件数 | {ttm_count} | |
 
-> 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
+> 若上述字段为 N/A 或缺失，请明确写"数据缺失，无法判断"，禁止编造。
+"""
+
+        # 添加指数估值数据（仅ETF/指数）
+        if context.get('etf_valuation'):
+            etf_val = context['etf_valuation']
+            inner = etf_val.get('valuation', etf_val)
+            cur = inner.get('current', {})
+            pct = inner.get('percentiles', {})
+            idx_name = inner.get('index_name', '')
+            idx_code = inner.get('index_code', '')
+
+            prompt += f"""
+### 指数估值分析 — {idx_name}（{idx_code}）
+
+| 指标 | 当前值 | 最适合的指数类型 | 关键用法 |
+|------|--------|-----------------|---------|
+| PE_TTM | {cur.get('PE_TTM', 'N/A')} | 沪深300、标普500、消费、医药 | 看历史分位，判断估值高低 |
+| PB | {cur.get('PB', 'N/A')} | 银行、上证50、红利、周期 | 判断资产安全边际，捕捉极端低估 |
+| PS | {cur.get('PS', 'N/A')} | 科创50、TMT、纳斯达克100 | 评估高增长但未盈利板块 |
+| ROE | {f"{cur.get('ROE', 'N/A'):.1f}%" if cur.get('ROE') else 'N/A'} | 所有宽基指数（尤其蓝筹） | 衡量指数赚钱能力，筛选优质指数 |
+"""
+
+            if pct:
+                prompt += """
+**历史分位点（整体法）**：
+| 指标 | 1年 | 3年 | 5年 | 全历史 |
+|------|-----|-----|-----|--------|
+"""
+                for metric in ['PE_TTM', 'PB', 'PS']:
+                    if metric in pct and pct[metric]:
+                        vals = []
+                        for w in ['1Y', '3Y', '5Y', 'ALL']:
+                            info = pct[metric].get(w, {})
+                            if info.get('percentile') is not None:
+                                zone_label = info.get('zone', '')
+                                vals.append(f"{info['percentile']:.0f}%（{zone_label}）")
+                            else:
+                                vals.append('--')
+                        prompt += f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |\n"
+
+                prompt += """
+> **估值区间**：<20%=低估、20-40%=偏低、40-60%=合理、60-80%=偏高、≥80%=高估
+>
+> **分析要点**：PE看周期，PB看底部，PS看成长，ROE看质量。单一指标不可靠，需结合历史分位 + 指数行业特性 + 宏观环境综合判断。若主要适配指标处于低估/偏低区间，可适当乐观；若处于偏高/高估区间，需提示风险。
 """
 
         # 添加筹码分布数据
@@ -1708,7 +1752,7 @@ class GeminiAnalyzer:
 ⚠️ **数据缺失警告**
 由于接口限制，当前无法获取完整的实时行情和技术指标数据。
 请 **忽略上述表格中的 N/A 数据**，重点依据 **【📰 舆情情报】** 中的新闻进行基本面和情绪面分析。
-在回答技术面问题（如均线、乖离率）时，请直接说明“数据缺失，无法判断”，**严禁编造数据**。
+在回答技术面问题（如均线、乖离率）时，请直接说明"数据缺失，无法判断"，**严禁编造数据**。
 """
 
         # 明确的输出要求
@@ -1730,7 +1774,7 @@ class GeminiAnalyzer:
 """
         prompt += f"""
 ### ⚠️ 重要：输出正确的股票名称格式
-正确的股票名称格式为“股票名称（股票代码）”，例如“贵州茅台（600519）”。
+正确的股票名称格式为"股票名称（股票代码）"，例如"贵州茅台（600519）"。
 如果上方显示的股票名称为"股票{code}"或不正确，请在分析开头**明确输出该股票的正确中文全称**。
 """
         if use_legacy_default_prompt:
@@ -1783,7 +1827,7 @@ class GeminiAnalyzer:
 - 所有 JSON 键名必须保持不变，不要翻译键名。
 - `decision_type` 必须保持为 `buy`、`hold`、`sell`。
 - 所有面向用户的人类可读文本值必须使用中文。
-- 当数据缺失时，请使用中文直接说明“{no_data_text}，无法判断”。
+- 当数据缺失时，请使用中文直接说明"{no_data_text}，无法判断"。
 """
         
         return prompt
@@ -1873,6 +1917,16 @@ class GeminiAnalyzer:
                 "turnover_rate": self._format_percent(realtime.get('turnover_rate')),
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
             })
+
+        # P0: ETF valuation enrichment
+        etf_val = context.get('etf_valuation')
+        if etf_val:
+            snapshot['etf_valuation'] = etf_val.get('valuation', etf_val)
+        elif isinstance(context.get('fundamental_context'), dict):
+            fctx = context['fundamental_context']
+            etf_val2 = fctx.get('etf_valuation')
+            if etf_val2:
+                snapshot['etf_valuation'] = etf_val2.get('valuation', {})
 
         return snapshot
 

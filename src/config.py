@@ -859,6 +859,12 @@ class Config:
     # 基本面缓存最大条目数（避免长时间运行内存增长）
     fundamental_cache_max_entries: int = 256
 
+    # === ETF/Index Valuation Configuration (P0) ===
+    enable_etf_valuation: bool = True
+    etf_valuation_timeout_seconds: float = 30.0
+    etf_valuation_max_workers: int = 8
+    etf_valuation_coverage_threshold: float = 50.0
+
     # === Portfolio PR2: import/risk/fx settings ===
     portfolio_risk_concentration_alert_pct: float = 35.0
     portfolio_risk_drawdown_alert_pct: float = 15.0
@@ -1567,6 +1573,27 @@ class Config:
                 256,
                 field_name='FUNDAMENTAL_CACHE_MAX_ENTRIES',
                 minimum=1,
+            ),
+            enable_etf_valuation=os.getenv('ENABLE_ETF_VALUATION', 'true').lower() == 'true',
+            etf_valuation_timeout_seconds=parse_env_float(
+                os.getenv('ETF_VALUATION_TIMEOUT_SECONDS'),
+                30.0,
+                field_name='ETF_VALUATION_TIMEOUT_SECONDS',
+                minimum=0.0,
+            ),
+            etf_valuation_max_workers=parse_env_int(
+                os.getenv('ETF_VALUATION_MAX_WORKERS'),
+                8,
+                field_name='ETF_VALUATION_MAX_WORKERS',
+                minimum=1,
+                maximum=32,
+            ),
+            etf_valuation_coverage_threshold=parse_env_float(
+                os.getenv('ETF_VALUATION_COVERAGE_THRESHOLD'),
+                50.0,
+                field_name='ETF_VALUATION_COVERAGE_THRESHOLD',
+                minimum=0.0,
+                maximum=100.0,
             ),
             portfolio_risk_concentration_alert_pct=parse_env_float(
                 os.getenv('PORTFOLIO_RISK_CONCENTRATION_ALERT_PCT'),

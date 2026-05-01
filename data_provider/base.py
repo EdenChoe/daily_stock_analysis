@@ -2490,6 +2490,171 @@ class DataFetcherManager:
 
             return [], [], source_chain, last_error
 
+    def get_etf_valuation(
+        self,
+        stock_code: str,
+        budget_seconds: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Get ETF/index valuation data for an ETF code (P0).
+
+        Flow:
+        1. Check if code is an ETF (_is_etf_code)
+        2. Resolve ETF → index via TushareFetcher.resolve_etf_index()
+        3. Fetch index_weight, daily_basic, income, balancesheet
+        4. Call EtfValuationService.calculate()
+        5. Return structured result dict
+
+        Returns None if: not an ETF, no Tushare token, resolution fails, calculation fails.
+        """
+        from src.config import get_config
+
+        config = get_config()
+        if not getattr(config, 'enable_etf_valuation', True):
+            logger.debug(f"[ETF估值] 全局开关已关闭")
+            return None
+
+        if not _is_etf_code(stock_code):
+            return None
+
+        budget = budget_seconds if budget_seconds is not None else getattr(config, 'etf_valuation_timeout_seconds', 30.0)
+        start_ts = time.time()
+
+        tushare_fetcher = None
+        for fetcher in self._fetchers:
+            if hasattr(fetcher, 'resolve_etf_index') and fetcher.is_available():
+                tushare_fetcher = fetcher
+                break
+
+        if tushare_fetcher is None:
+            logger.debug(f"[ETF估值] 无可用的 Tushare 数据源 (缺少 Token 或未初始化)")
+            return None
+
+        try:
+            # 1. Resolve ETF → index
+            ts_code = tushare_fetcher._convert_stock_code(stock_code)
+            resolved = tushare_fetcher.resolve_etf_index(ts_code)
+            if resolved is None:
+                logger.info(f"[ETF估值] {stock_code} 无法解析为指数")
+                return None
+            index_code, index_name, etf_type = resolved
+
+            elapsed = time.time() - start_ts
+            if elapsed > budget:
+                logger.warning(f"[ETF估值] {stock_code} 预算耗尽: {elapsed:.1f}s > {budget}s")
+                return None
+
+            # 2. Fetch index weights
+            weights_df = tushare_fetcher.get_index_weights(index_code)
+            if weights_df is None or len(weights_df) == 0:
+                logger.warning(f"[ETF估值] {index_code} 权重数据为空")
+                return None
+
+            elapsed = time.time() - start_ts
+            if elapsed > budget:
+                logger.warning(f"[ETF估值] {stock_code} 预算耗尽在权重获取后: {elapsed:.1f}s")
+                return None
+
+            # 3. Fetch stock-level data
+            from src.services.etf_valuation_cache import EtfValuationCache
+            cache = EtfValuationCache()
+
+            weight_dates = sorted(weights_df['trade_date'].unique())
+            date_max = max(weight_dates)
+            date_min = str(int(weight_dates[0][:4]) - 5) + weight_dates[0][4:]
+
+            all_stocks = sorted(weights_df['ts_code'].unique())
+            a_codes = [c for c in all_stocks if not c.endswith('.HK')]
+
+            max_workers = int(getattr(config, 'etf_valuation_max_workers', 8))
+
+            # daily_basic with incremental cache
+            cached_dfs = []
+            missing = []
+            for code in a_codes:
+                need_fetch, fetch_start, fetch_end = cache.daily_basic_missing_range(code, date_min, date_max)
+                if need_fetch:
+                    missing.append((code, fetch_start, fetch_end))
+                else:
+                    cached = cache.load_stock_cache('daily_basic', code)
+                    if cached and cached.get('records'):
+                        df_c = pd.DataFrame(cached['records'])
+                        df_c = df_c[(df_c['trade_date'] >= date_min) & (df_c['trade_date'] <= date_max)]
+                        if len(df_c) > 0:
+                            cached_dfs.append(df_c)
+
+            logger.info(
+                f"[ETF估值] daily_basic 缓存命中: {len(cached_dfs)}/{len(a_codes)}, "
+                f"需获取 {len(missing)}只"
+            )
+
+            if missing:
+                batch_start = min(s for _, s, _ in missing)
+                batch_end = max(e for _, _, e in missing)
+                missing_codes = [c for c, _, _ in missing]
+                fetched = tushare_fetcher.batch_get_stock_daily_basic(
+                    missing_codes, batch_start, batch_end, max_workers=max_workers
+                )
+                for code in missing_codes:
+                    subset = fetched[fetched['ts_code'] == code] if len(fetched) > 0 else pd.DataFrame()
+                    if len(subset) > 0:
+                        cache.merge_daily_basic_cache(code, subset)
+                if len(fetched) > 0:
+                    cached_dfs.append(fetched)
+
+            daily_basic_df = pd.concat(cached_dfs, ignore_index=True) if cached_dfs else pd.DataFrame()
+            if len(daily_basic_df) == 0:
+                logger.warning(f"[ETF估值] {stock_code} 无 daily_basic 数据")
+                return None
+
+            elapsed = time.time() - start_ts
+            if elapsed > budget:
+                logger.warning(f"[ETF估值] {stock_code} 预算耗尽在 daily_basic 后: {elapsed:.1f}s")
+                return None
+
+            # income
+            income_df = tushare_fetcher.batch_get_stock_income(a_codes, max_workers=max_workers)
+
+            # balancesheet
+            balancesheet_df = tushare_fetcher.batch_get_stock_balancesheet(a_codes, max_workers=max_workers)
+
+            # 4. Calculate
+            from src.services.etf_valuation_service import EtfValuationService
+
+            service = EtfValuationService(
+                min_coverage=float(getattr(config, 'etf_valuation_coverage_threshold', 50.0)),
+            )
+            result = service.calculate(
+                weights_df=weights_df,
+                daily_basic_df=daily_basic_df,
+                income_df=income_df,
+                balancesheet_df=balancesheet_df,
+                hk_fina_df=None,
+                roe_df=None,
+            )
+            result.index_code = index_code
+            result.index_name = index_name
+
+            duration_ms = int((time.time() - start_ts) * 1000)
+            logger.info(
+                f"[ETF估值] {stock_code}({index_name}) 完成: "
+                f"PE={result.current_pe}, PB={result.current_pb}, PS={result.current_ps}, "
+                f"耗时={duration_ms}ms"
+            )
+
+            return {
+                'status': 'ok',
+                'valuation': result.to_dict(),
+                'source_chain': [{'provider': 'tushare_etf_valuation', 'result': 'ok', 'duration_ms': duration_ms}],
+                'errors': result.errors,
+                'elapsed_ms': duration_ms,
+            }
+
+        except Exception as e:
+            duration_ms = int((time.time() - start_ts) * 1000)
+            logger.warning(f"[ETF估值] {stock_code} 估值链路异常: {e}", exc_info=True)
+            return None
+
     def get_sector_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """获取板块涨跌榜（自动切换数据源）"""
         # 按需求固定回退顺序：Akshare(EM) -> Akshare(Sina) -> Tushare -> Efinance

@@ -609,7 +609,8 @@ class NotificationService(
                 ])
 
                 self._append_market_snapshot(report_lines, result)
-                
+                self._append_etf_valuation(report_lines, result)
+
                 # 核心看点
                 if hasattr(result, 'key_points') and result.key_points:
                     report_lines.extend([
@@ -921,7 +922,8 @@ class NotificationService(
                     ])
 
                 self._append_market_snapshot(report_lines, result)
-                
+                self._append_etf_valuation(report_lines, result)
+
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
                 if data_persp:
@@ -1397,7 +1399,8 @@ class NotificationService(
         ]
 
         self._append_market_snapshot(lines, result)
-        
+        self._append_etf_valuation(lines, result)
+
         # 核心决策（一句话）
         one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
         if one_sentence:
@@ -1534,6 +1537,54 @@ class NotificationService(
             ])
 
         lines.append("")
+
+    def _append_etf_valuation(self, lines: List[str], result: AnalysisResult) -> None:
+        """Append ETF/index valuation block to report lines (P0)."""
+        snapshot = getattr(result, 'market_snapshot', None)
+        if not snapshot:
+            return
+
+        etf_val = snapshot.get('etf_valuation')
+        if not etf_val:
+            return
+
+        cur = etf_val.get('current', {})
+        idx_name = etf_val.get('index_name', '')
+        pct = etf_val.get('percentiles', {})
+
+        lines.extend([
+            "### 📊 指数估值分析",
+            "",
+            f"| PE_TTM | PB | PS | ROE | 所属指数 |",
+            "|--------|----|----|-----|---------|",
+        ])
+
+        pe_s = f"{cur.get('PE_TTM', '--'):.1f}" if cur.get('PE_TTM') else '--'
+        pb_s = f"{cur.get('PB', '--'):.2f}" if cur.get('PB') else '--'
+        ps_s = f"{cur.get('PS', '--'):.1f}" if cur.get('PS') else '--'
+        roe_s = f"{cur.get('ROE', '--'):.1f}%" if cur.get('ROE') else '--'
+        lines.append(f"| {pe_s} | {pb_s} | {ps_s} | {roe_s} | {idx_name} |")
+        lines.append("")
+
+        if pct:
+            lines.extend([
+                "**分位点:**",
+                "",
+                "| 指标 | 1年 | 3年 | 5年 | 全历史 |",
+                "|------|-----|-----|-----|--------|",
+            ])
+            for metric in ['PE_TTM', 'PB', 'PS']:
+                if metric in pct and pct[metric]:
+                    vals = []
+                    for w in ['1Y', '3Y', '5Y', 'ALL']:
+                        info = pct[metric].get(w, {})
+                        if info.get('percentile') is not None:
+                            zone = info.get('zone', '')
+                            vals.append(f"{info['percentile']:.0f}%{zone}")
+                        else:
+                            vals.append('--')
+                    lines.append(f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |")
+            lines.append("")
 
     def _should_use_image_for_channel(
         self, channel: NotificationChannel, image_bytes: Optional[bytes]

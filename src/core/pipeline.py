@@ -25,7 +25,7 @@ import pandas as pd
 from src.config import get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import normalize_stock_code
+from data_provider.base import normalize_stock_code, _is_etf_code
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import GeminiAnalyzer, AnalysisResult, fill_chip_structure_if_needed, fill_price_position_if_needed
 from src.data.stock_mapping import STOCK_NAME_MAP
@@ -328,6 +328,16 @@ class StockAnalysisPipeline:
                 code,
                 fundamental_context,
             )
+
+            # P0: ETF valuation enrichment (fail-open)
+            if _is_etf_code(code):
+                try:
+                    budget = getattr(self.config, 'etf_valuation_timeout_seconds', 30.0)
+                    etf_valuation = self.fetcher_manager.get_etf_valuation(code, budget_seconds=budget)
+                    if etf_valuation and isinstance(fundamental_context, dict):
+                        fundamental_context['etf_valuation'] = etf_valuation
+                except Exception as e:
+                    logger.warning(f"{stock_name}({code}) ETF估值获取失败: {e}")
 
             # P0: write-only snapshot, fail-open, no read dependency on this table.
             try:
@@ -684,6 +694,12 @@ class StockAnalysisPipeline:
                 "invalid fundamental context",
             )
         )
+
+        # P0: ETF valuation into enhanced context
+        if enhanced.get('is_index_etf') and isinstance(fundamental_context, dict):
+            etf_val = fundamental_context.get('etf_valuation')
+            if etf_val:
+                enhanced['etf_valuation'] = etf_val
 
         return enhanced
 
