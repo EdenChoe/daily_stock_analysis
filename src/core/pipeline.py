@@ -336,6 +336,10 @@ class StockAnalysisPipeline:
                     etf_valuation = self.fetcher_manager.get_etf_valuation(code, budget_seconds=budget)
                     if etf_valuation and isinstance(fundamental_context, dict):
                         fundamental_context['etf_valuation'] = etf_valuation
+                        idx_name = etf_valuation.get('valuation', {}).get('index_name', '?')
+                        logger.info(f"[ETF估值-数据流] {stock_name}({code}) 已存入 fundamental_context, 指数={idx_name}")
+                    elif isinstance(fundamental_context, dict):
+                        logger.info(f"[ETF估值-数据流] {stock_name}({code}) ETF估值返回None, 未存入fundamental_context")
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) ETF估值获取失败: {e}")
 
@@ -700,6 +704,10 @@ class StockAnalysisPipeline:
             etf_val = fundamental_context.get('etf_valuation')
             if etf_val:
                 enhanced['etf_valuation'] = etf_val
+                idx_name = etf_val.get('valuation', {}).get('index_name', '?')
+                logger.info(f"[ETF估值-数据流] {enhanced.get('code','?')}({enhanced.get('name','?')}) 已转入 enhanced context, 指数={idx_name}")
+            else:
+                logger.info(f"[ETF估值-数据流] {enhanced.get('code','?')} 是ETF但fundamental_context中无etf_valuation")
 
         return enhanced
 

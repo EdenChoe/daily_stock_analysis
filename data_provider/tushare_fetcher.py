@@ -1343,6 +1343,73 @@ class TushareFetcher(BaseFetcher):
             logger.warning(f"[ETF估值] get_index_weights 失败 {index_code}: {e}")
             return None
 
+    def get_etf_portfolio_weights(self, etf_ts_code: str) -> Optional[pd.DataFrame]:
+        """
+        Fallback: use fund_portfolio API to get ETF holdings as pseudo weights.
+
+        For HK indices where index_weight returns empty (e.g. HSSCITI.HI),
+        the ETF's own holdings serve as the constituent list.
+
+        Returns DataFrame with columns: ts_code, trade_date, weight, w, w_pct, is_hk
+        (compatible with get_index_weights output format)
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            df = self._api.fund_portfolio(ts_code=etf_ts_code)
+            if df is None or len(df) == 0:
+                logger.warning(f"[ETF估值] fund_portfolio 返回空: {etf_ts_code}")
+                return None
+
+            # fund_portfolio columns: ts_code(ETF code), end_date, symbol, name, stk_mkv_ratio
+            # Convert to index_weight-compatible format
+            # Drop ETF's own ts_code to avoid column conflict, then use symbol as stock code
+            df = df.drop(columns=['ts_code', 'name'], errors='ignore')
+            df = df.rename(columns={'end_date': 'trade_date'})
+
+            # Convert stock symbols to proper ts_code format
+            def _normalize_symbol(sym) -> str:
+                sym = str(sym).strip().upper()
+                if '.HK' in sym:
+                    return self._pad_hk_code(sym)
+                if sym.endswith('.SH') or sym.endswith('.SZ') or sym.endswith('.BJ'):
+                    return sym
+                if sym.startswith('6'):
+                    return sym + '.SH'
+                if sym.startswith(('0', '3')):
+                    return sym + '.SZ'
+                if sym.startswith(('8', '4')):
+                    return sym + '.BJ'
+                if sym.isdigit() and len(sym) <= 5:
+                    if len(sym) <= 4:
+                        return self._pad_hk_code(sym + '.HK')
+                    return sym + '.HK'
+                return sym
+
+            df['ts_code'] = df['symbol'].apply(_normalize_symbol)
+            df['weight'] = pd.to_numeric(df['stk_mkv_ratio'], errors='coerce')
+            df = df.dropna(subset=['weight'])
+            if len(df) == 0:
+                logger.warning(f"[ETF估值] fund_portfolio 无有效权重: {etf_ts_code}")
+                return None
+
+            df['w_pct'] = df['weight']
+            df['w'] = df['w_pct'] / 100.0
+            df['is_hk'] = df['ts_code'].apply(lambda c: c.endswith('.HK'))
+            df.loc[df['is_hk'], 'ts_code'] = df.loc[df['is_hk'], 'ts_code'].apply(self._pad_hk_code)
+
+            logger.info(
+                f"[ETF估值] fund_portfolio {etf_ts_code}: {len(df)}条持仓记录, "
+                f"{df['trade_date'].nunique()}个报告期, "
+                f"{df['ts_code'].nunique()}只成分股"
+            )
+            return df
+        except Exception as e:
+            logger.warning(f"[ETF估值] get_etf_portfolio_weights 失败 {etf_ts_code}: {e}")
+            return None
+
     def get_stock_daily_basic(
         self, ts_code: str, start_date: str, end_date: str
     ) -> Optional[pd.DataFrame]:
@@ -1486,6 +1553,55 @@ class TushareFetcher(BaseFetcher):
                 done += 1
                 if done % 20 == 0 or done == len(ts_codes):
                     logger.debug(f"[ETF估值] balancesheet {done}/{len(ts_codes)} ({success_count[0]}成功)")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    def get_stock_hk_fina_indicator(self, ts_code: str) -> Optional[pd.DataFrame]:
+        """
+        Fetch hk_fina_indicator for a single HK stock.
+
+        Fields: ts_code, end_date, pe_ttm, pb_ttm, total_market_cap,
+                operate_income, roe_yearly, eps_ttm, bps, etc.
+        """
+        if self._api is None:
+            return None
+
+        try:
+            self._check_rate_limit()
+            code_api = self._pad_hk_code(ts_code)
+            df = self._api.hk_fina_indicator(ts_code=code_api)
+            if df is not None and len(df) > 0:
+                df['ts_code'] = code_api
+            return df
+        except Exception as e:
+            logger.debug(f"[ETF估值] hk_fina_indicator 失败 {ts_code}: {e}")
+            return None
+
+    def batch_get_stock_hk_fina_indicator(
+        self, ts_codes: List[str], max_workers: int = 6
+    ) -> pd.DataFrame:
+        """Thread-parallel hk_fina_indicator fetch for HK stocks."""
+        if self._api is None or not ts_codes:
+            return pd.DataFrame()
+
+        results: List[pd.DataFrame] = []
+        success_count = [0]
+        lock = threading.Lock()
+
+        def _fetch_one(code: str) -> None:
+            df = self.get_stock_hk_fina_indicator(code)
+            if df is not None and len(df) > 0:
+                with lock:
+                    results.append(df)
+                    success_count[0] += 1
+
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(ts_codes))) as executor:
+            futures = {executor.submit(_fetch_one, c): c for c in ts_codes}
+            done = 0
+            for future in as_completed(futures):
+                done += 1
+                if done % 10 == 0 or done == len(ts_codes):
+                    logger.debug(f"[ETF估值] hk_fina {done}/{len(ts_codes)} ({success_count[0]}成功)")
 
         return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
 

@@ -2544,10 +2544,15 @@ class DataFetcherManager:
                 logger.warning(f"[ETF估值] {stock_code} 预算耗尽: {elapsed:.1f}s > {budget}s")
                 return None
 
-            # 2. Fetch index weights
+            # 2. Fetch index weights (fallback to fund_portfolio for HK indices)
             weights_df = tushare_fetcher.get_index_weights(index_code)
+            is_portfolio_fallback = False
             if weights_df is None or len(weights_df) == 0:
-                logger.warning(f"[ETF估值] {index_code} 权重数据为空")
+                logger.info(f"[ETF估值] {index_code} index_weight为空, 尝试 fund_portfolio 回退: {ts_code}")
+                weights_df = tushare_fetcher.get_etf_portfolio_weights(ts_code)
+                is_portfolio_fallback = True
+            if weights_df is None or len(weights_df) == 0:
+                logger.warning(f"[ETF估值] {stock_code} 权重数据为空 (index_weight + fund_portfolio 均失败)")
                 return None
 
             elapsed = time.time() - start_ts
@@ -2565,13 +2570,21 @@ class DataFetcherManager:
 
             all_stocks = sorted(weights_df['ts_code'].unique())
             a_codes = [c for c in all_stocks if not c.endswith('.HK')]
+            hk_codes = [c for c in all_stocks if c.endswith('.HK')]
+            # daily_basic may work for some HK stocks; try all codes
+            fetch_codes = a_codes + hk_codes
+
+            logger.info(
+                f"[ETF估值] 成分股: 总数={len(all_stocks)}, A股={len(a_codes)}, 港股={len(hk_codes)}"
+                + (", 来源=fund_portfolio" if is_portfolio_fallback else "")
+            )
 
             max_workers = int(getattr(config, 'etf_valuation_max_workers', 8))
 
-            # daily_basic with incremental cache
+            # daily_basic with incremental cache (try all codes including HK)
             cached_dfs = []
             missing = []
-            for code in a_codes:
+            for code in fetch_codes:
                 need_fetch, fetch_start, fetch_end = cache.daily_basic_missing_range(code, date_min, date_max)
                 if need_fetch:
                     missing.append((code, fetch_start, fetch_end))
@@ -2584,7 +2597,7 @@ class DataFetcherManager:
                             cached_dfs.append(df_c)
 
             logger.info(
-                f"[ETF估值] daily_basic 缓存命中: {len(cached_dfs)}/{len(a_codes)}, "
+                f"[ETF估值] daily_basic 缓存命中: {len(cached_dfs)}/{len(fetch_codes)}, "
                 f"需获取 {len(missing)}只"
             )
 
@@ -2603,20 +2616,37 @@ class DataFetcherManager:
                     cached_dfs.append(fetched)
 
             daily_basic_df = pd.concat(cached_dfs, ignore_index=True) if cached_dfs else pd.DataFrame()
-            if len(daily_basic_df) == 0:
-                logger.warning(f"[ETF估值] {stock_code} 无 daily_basic 数据")
+            if len(daily_basic_df) == 0 and not hk_codes:
+                logger.warning(f"[ETF估值] {stock_code} 无 daily_basic 数据且无港股")
                 return None
+            if len(daily_basic_df) == 0 and hk_codes:
+                logger.info(
+                    f"[ETF估值] {stock_code} daily_basic 全失败 (纯港股), "
+                    f"直接使用 hk_fina_indicator ({len(hk_codes)}只)"
+                )
 
             elapsed = time.time() - start_ts
             if elapsed > budget:
-                logger.warning(f"[ETF估值] {stock_code} 预算耗尽在 daily_basic 后: {elapsed:.1f}s")
-                return None
+                logger.warning(
+                    f"[ETF估值] {stock_code} daily_basic 耗时 {elapsed:.1f}s 超过预算 {budget}s, "
+                    f"跳过 income/balancesheet, 仅基于 daily_basic 计算"
+                )
+                # 有 daily_basic 就直接算估值，跳过 income/balancesheet
+                income_df = pd.DataFrame()
+                balancesheet_df = pd.DataFrame()
+            else:
+                # income (A-share only)
+                income_df = tushare_fetcher.batch_get_stock_income(a_codes, max_workers=max_workers) if a_codes else pd.DataFrame()
 
-            # income
-            income_df = tushare_fetcher.batch_get_stock_income(a_codes, max_workers=max_workers)
+                # balancesheet (A-share only)
+                balancesheet_df = tushare_fetcher.batch_get_stock_balancesheet(a_codes, max_workers=max_workers) if a_codes else pd.DataFrame()
 
-            # balancesheet
-            balancesheet_df = tushare_fetcher.batch_get_stock_balancesheet(a_codes, max_workers=max_workers)
+            # hk_fina_indicator for HK stocks
+            hk_fina_df = pd.DataFrame()
+            if hk_codes:
+                hk_fina_df = tushare_fetcher.batch_get_stock_hk_fina_indicator(
+                    hk_codes, max_workers=min(max_workers, 6)
+                )
 
             # 4. Calculate
             from src.services.etf_valuation_service import EtfValuationService
@@ -2629,7 +2659,7 @@ class DataFetcherManager:
                 daily_basic_df=daily_basic_df,
                 income_df=income_df,
                 balancesheet_df=balancesheet_df,
-                hk_fina_df=None,
+                hk_fina_df=hk_fina_df if len(hk_fina_df) > 0 else None,
                 roe_df=None,
             )
             result.index_code = index_code

@@ -654,5 +654,52 @@ class AgentExecutor:
             if context.get("news_context"):
                 parts.append(f"\n[系统已获取的新闻与舆情情报]\n{context['news_context']}")
 
+            # P0: ETF/index valuation injection (Agent mode, mirrors analyzer._format_prompt)
+            if context.get("fundamental_context") and isinstance(context["fundamental_context"], dict):
+                etf_val = context["fundamental_context"].get("etf_valuation")
+                if etf_val:
+                    inner = etf_val.get("valuation", etf_val)
+                    cur = inner.get("current", {}) or {}
+                    pct = inner.get("percentiles", {}) or {}
+                    idx_name = inner.get("index_name", "")
+                    idx_code = inner.get("index_code", "")
+                    parts.append(f"\n[系统已获取的指数估值数据]\n### 指数估值分析 — {idx_name}（{idx_code}）")
+                    lines = [
+                        "| 指标 | 当前值 |",
+                        "|------|--------|",
+                    ]
+                    pe_s = f"{cur['PE_TTM']:.1f}" if cur.get('PE_TTM') else 'N/A'
+                    pb_s = f"{cur['PB']:.2f}" if cur.get('PB') else 'N/A'
+                    ps_s = f"{cur['PS']:.1f}" if cur.get('PS') else 'N/A'
+                    roe_s = f"{cur['ROE']:.1f}%" if cur.get('ROE') else 'N/A'
+                    lines.append(f"| PE_TTM | {pe_s} |")
+                    lines.append(f"| PB | {pb_s} |")
+                    lines.append(f"| PS | {ps_s} |")
+                    lines.append(f"| ROE | {roe_s} |")
+                    if pct:
+                        lines.append("")
+                        lines.append("**历史分位点（整体法）**：")
+                        lines.append("| 指标 | 1年 | 3年 | 5年 | 全历史 |")
+                        lines.append("|------|-----|-----|-----|--------|")
+                        for metric in ['PE_TTM', 'PB', 'PS']:
+                            if metric in pct and pct[metric]:
+                                vals = []
+                                for w in ['1Y', '3Y', '5Y', 'ALL']:
+                                    info = pct[metric].get(w, {}) or {}
+                                    if info.get('percentile') is not None:
+                                        zone_label = info.get('zone', '')
+                                        vals.append(f"{info['percentile']:.0f}%（{zone_label}）")
+                                    else:
+                                        vals.append('--')
+                                lines.append(f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |")
+                        lines.append("> **估值区间**：<20%=低估、20-40%=偏低、40-60%=合理、60-80%=偏高、≥80%=高估")
+                    parts.append("\n".join(lines))
+                    logger.info(
+                        f"[ETF估值-数据流] Agent模式已注入LLM提示词: {idx_name}({idx_code}) "
+                        f"PE={cur.get('PE_TTM','?')} PB={cur.get('PB','?')} "
+                        f"PS={cur.get('PS','?')} ROE={cur.get('ROE','?')} "
+                        f"分位维度={list(pct.keys()) if pct else '无'}"
+                    )
+
         parts.append("\n请使用可用工具获取缺失的数据（如历史K线、新闻等），然后以决策仪表盘 JSON 格式输出分析结果。")
         return "\n".join(parts)

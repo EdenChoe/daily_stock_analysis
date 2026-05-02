@@ -133,6 +133,16 @@ def _compact_fundamental_context(fundamental_context: dict) -> dict:
             }
         else:
             compact[block] = {"status": "failed", "data": {}}
+    # P0: Include ETF/index valuation (different structure: {status, valuation, source_chain})
+    etf_val = fundamental_context.get("etf_valuation")
+    if etf_val and isinstance(etf_val, dict):
+        inner = etf_val.get("valuation", etf_val)
+        compact["etf_valuation"] = {
+            "index_name": inner.get("index_name", ""),
+            "index_code": inner.get("index_code", ""),
+            "current": inner.get("current", {}),
+            "percentiles": inner.get("percentiles", {}),
+        }
     return compact
 
 

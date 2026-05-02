@@ -1592,6 +1592,14 @@ class GeminiAnalyzer:
             pct = inner.get('percentiles', {})
             idx_name = inner.get('index_name', '')
             idx_code = inner.get('index_code', '')
+            logger.info(
+                f"[ETF估值-数据流] 已注入LLM提示词: {idx_name}({idx_code}) "
+                f"PE={cur.get('PE_TTM','?')} PB={cur.get('PB','?')} "
+                f"PS={cur.get('PS','?')} ROE={cur.get('ROE','?')} "
+                f"分位维度={list(pct.keys()) if pct else '无'}"
+            )
+        else:
+            logger.info(f"[ETF估值-数据流] _format_prompt: context中无etf_valuation字段")
 
             prompt += f"""
 ### 指数估值分析 — {idx_name}（{idx_code}）
@@ -1922,11 +1930,19 @@ class GeminiAnalyzer:
         etf_val = context.get('etf_valuation')
         if etf_val:
             snapshot['etf_valuation'] = etf_val.get('valuation', etf_val)
+            idx_name = snapshot['etf_valuation'].get('index_name', '?')
+            logger.info(f"[ETF估值-数据流] _build_market_snapshot: 已注入ETF估值, 指数={idx_name}")
         elif isinstance(context.get('fundamental_context'), dict):
             fctx = context['fundamental_context']
             etf_val2 = fctx.get('etf_valuation')
             if etf_val2:
                 snapshot['etf_valuation'] = etf_val2.get('valuation', {})
+                idx_name = snapshot['etf_valuation'].get('index_name', '?')
+                logger.info(f"[ETF估值-数据流] _build_market_snapshot(fundamental_context回退): 已注入ETF估值, 指数={idx_name}")
+            else:
+                logger.info(f"[ETF估值-数据流] _build_market_snapshot: 无ETF估值数据")
+        else:
+            logger.info(f"[ETF估值-数据流] _build_market_snapshot: 无ETF估值数据")
 
         return snapshot
 
