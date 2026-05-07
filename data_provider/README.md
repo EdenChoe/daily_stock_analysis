@@ -1,0 +1,44 @@
+# data_provider/ — 多数据源适配层
+
+统一的数据获取接口，封装多种数据源（Tushare、AkShare、BaoStock、YFinance 等），提供自动 fallback 机制。
+
+## 关键文件
+
+| 文件 | 职责 |
+|------|------|
+| `base.py` | **基类与接口**：定义 `DataFetcher` 抽象类、`DataFetcherManager` 调度器、股票代码标准化 |
+| `tushare_fetcher.py` | **Tushare 数据源**：主要数据源，提供 OHLCV、财务数据、指数权重、ETF 持仓等 |
+| `akshare_fetcher.py` | **AkShare 数据源**：免费开源数据源，作为主要 fallback |
+| `baostock_fetcher.py` | **BaoStock 数据源**：证券宝数据源 |
+| `efinance_fetcher.py` | **EFinance 数据源**：东方财富数据 |
+| `yfinance_fetcher.py` | **YFinance 数据源**：美股数据主要来源 |
+| `longbridge_fetcher.py` | **LongBridge 数据源**：港股/美股实时数据 |
+| `pytdx_fetcher.py` | **PyTDX 数据源**：通达信数据接口 |
+| `tickflow_fetcher.py` | **TickFlow 数据源**：另类数据 |
+| `fundamental_adapter.py` | **基本面适配器**：统一不同数据源的基本面数据格式 |
+| `realtime_types.py` | 实时行情数据类型定义 |
+| `us_index_mapping.py` | 美股指数映射 |
+
+## 架构
+
+```
+DataFetcherManager
+  ├─ TushareFetcher (优先级最高)
+  ├─ AkShareFetcher
+  ├─ BaoStockFetcher
+  ├─ YFinanceFetcher (美股)
+  └─ ... (其他 fallback)
+```
+
+- Manager 按优先级依次尝试各数据源
+- 每个 Fetcher 通过 `is_available()` 报告可用性
+- 单一数据源失败不阻塞整体流程
+
+## Changelog
+
+- 2026-05-07 — tushare_fetcher.py: income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口，节省 ~93% API 调用
+- 2026-05-07 — tushare_fetcher.py: 速率限制默认值 80 → 500（最高配额）
+- 2026-05-07 — base.py get_etf_valuation(): income/balancesheet 增量缓存 + 中间预算检查点 + force_rebuild_cache 跳过缓存逻辑
+- 2026-05-06 — tushare_fetcher.py 新增 get_index_daily_data()，支持获取标的指数日线数据用于 ETF 成交量增强
+- 2026-05-04 — base.py 修改：ETF 估值数据获取增强
+- 2026-04-30 — 新增 fundamental_adapter.py，统一基本面数据接口

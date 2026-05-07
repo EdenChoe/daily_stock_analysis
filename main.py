@@ -357,6 +357,13 @@ def parse_arguments() -> argparse.Namespace:
         help='强制回测（即使已有回测结果也重新计算）'
     )
 
+    # === Cache rebuild ===
+    parser.add_argument(
+        '--rebuild-cache',
+        action='store_true',
+        help='跳过所有缓存，放开超时限制，全量重取历史数据（用于首次初始化或缓存修复）'
+    )
+
     return parser.parse_args()
 
 
@@ -440,6 +447,15 @@ def run_full_analysis(
         # 命令行参数 --single-notify 覆盖配置（#55）
         if getattr(args, 'single_notify', False):
             config.single_stock_notify = True
+
+        # --rebuild-cache: 放开所有超时, 跳过缓存, 全量重取历史数据
+        if getattr(args, 'rebuild_cache', False):
+            config.force_rebuild_cache = True
+            config.etf_valuation_timeout_seconds = 3600.0
+            config.fundamental_stage_timeout_seconds = 3600.0
+            config.fundamental_fetch_timeout_seconds = 60.0
+            config.strategy_backtest_timeout_seconds = 3600.0
+            logger.info("--rebuild-cache: 已放开所有超时限制, 将跳过缓存全量重取")
 
         # Issue #190: 个股与大盘复盘合并推送
         merge_notification = (

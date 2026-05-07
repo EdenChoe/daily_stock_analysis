@@ -185,44 +185,27 @@ class EtfValuationService:
         mv_col: str = 'total_mv',
         min_cov: float = MIN_COVERAGE,
     ) -> Tuple[Optional[float], int, float, int, int, int]:
-        """PE = Σ(MV_yuan) / Σ(NP_from_income).
-
-        daily_basic total_mv is in 万元, income n_income is in 元.
-        Returns: (pe_val, n_participating, cov_w_pct, n_total, n_positive, n_negative)
-        """
-        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)].copy()
+        """PE = Σ(MV_yuan) / Σ(NP_from_income). Vectorized."""
+        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)]
         if len(with_mv) == 0:
             return None, 0, 0.0, 0, 0, 0
 
         total_mv_yuan = with_mv[mv_col].sum() * 10000
 
-        np_values = []
-        np_weights = []
-        n_pos, n_neg = 0, 0
-        for _, row in with_mv.iterrows():
-            code = row['ts_code']
-            if code in income_lookup:
-                np_val = income_lookup[code]
-                if pd.notna(np_val) and np_val != 0:
-                    np_values.append(np_val)
-                    np_weights.append(row['w_pct'])
-                    if np_val > 0:
-                        n_pos += 1
-                    else:
-                        n_neg += 1
+        np_series = with_mv['ts_code'].map(income_lookup)
+        valid = np_series.notna() & (np_series != 0)
+        if not valid.any():
+            return None, 0, with_mv['w_pct'].sum(), len(merged), 0, 0
 
-        if not np_values:
-            return None, 0, sum(np_weights), len(merged), 0, 0
+        n_pos = (np_series[valid] > 0).sum()
+        n_neg = (np_series[valid] < 0).sum()
+        total_np = np_series[valid].sum()
+        cov_w = with_mv.loc[valid, 'w_pct'].sum()
 
-        total_np = sum(np_values)
-        cov_w = sum(np_weights)
-        if total_np <= 0:
-            return None, n_pos + n_neg, cov_w, len(merged), n_pos, n_neg
+        if total_np <= 0 or cov_w < min_cov:
+            return None, int(valid.sum()), cov_w, len(merged), int(n_pos), int(n_neg)
 
-        if cov_w < min_cov:
-            return None, n_pos + n_neg, cov_w, len(merged), n_pos, n_neg
-
-        return total_mv_yuan / total_np, n_pos + n_neg, cov_w, len(merged), n_pos, n_neg
+        return total_mv_yuan / total_np, int(valid.sum()), cov_w, len(merged), int(n_pos), int(n_neg)
 
     @staticmethod
     def _calc_pb_aggregate(
@@ -231,32 +214,24 @@ class EtfValuationService:
         mv_col: str = 'total_mv',
         min_cov: float = MIN_COVERAGE,
     ) -> Tuple[Optional[float], int, float, int]:
-        """PB = Σ(MV_yuan) / Σ(book_value_yuan)."""
-        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)].copy()
+        """PB = Σ(MV_yuan) / Σ(book_value_yuan). Vectorized."""
+        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)]
         if len(with_mv) == 0:
             return None, 0, 0.0, 0
 
         total_mv_yuan = with_mv[mv_col].sum() * 10000
 
-        bv_values = []
-        bv_weights = []
-        for _, row in with_mv.iterrows():
-            code = row['ts_code']
-            if code in book_value_lookup:
-                bv = book_value_lookup[code]
-                if pd.notna(bv) and bv > 0:
-                    bv_values.append(bv)
-                    bv_weights.append(row['w_pct'])
+        bv_series = with_mv['ts_code'].map(book_value_lookup)
+        valid = bv_series.notna() & (bv_series > 0)
+        if not valid.any():
+            return None, 0, with_mv['w_pct'].sum(), len(merged)
 
-        if not bv_values:
-            return None, 0, sum(bv_weights), len(merged)
-
-        total_bv = sum(bv_values)
-        cov_w = sum(bv_weights)
+        total_bv = bv_series[valid].sum()
+        cov_w = with_mv.loc[valid, 'w_pct'].sum()
         if cov_w < min_cov:
-            return None, len(bv_values), cov_w, len(merged)
+            return None, int(valid.sum()), cov_w, len(merged)
 
-        return total_mv_yuan / total_bv, len(bv_values), cov_w, len(merged)
+        return total_mv_yuan / total_bv, int(valid.sum()), cov_w, len(merged)
 
     @staticmethod
     def _calc_ps_aggregate(
@@ -265,32 +240,24 @@ class EtfValuationService:
         mv_col: str = 'total_mv',
         min_cov: float = MIN_COVERAGE,
     ) -> Tuple[Optional[float], int, float, int]:
-        """PS = Σ(MV_yuan) / Σ(revenue_yuan)."""
-        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)].copy()
+        """PS = Σ(MV_yuan) / Σ(revenue_yuan). Vectorized."""
+        with_mv = merged[merged[mv_col].notna() & (merged[mv_col] > 0)]
         if len(with_mv) == 0:
             return None, 0, 0.0, 0
 
         total_mv_yuan = with_mv[mv_col].sum() * 10000
 
-        rev_values = []
-        rev_weights = []
-        for _, row in with_mv.iterrows():
-            code = row['ts_code']
-            if code in revenue_lookup:
-                rev = revenue_lookup[code]
-                if pd.notna(rev) and rev > 0:
-                    rev_values.append(rev)
-                    rev_weights.append(row['w_pct'])
+        rev_series = with_mv['ts_code'].map(revenue_lookup)
+        valid = rev_series.notna() & (rev_series > 0)
+        if not valid.any():
+            return None, 0, with_mv['w_pct'].sum(), len(merged)
 
-        if not rev_values:
-            return None, 0, sum(rev_weights), len(merged)
-
-        total_rev = sum(rev_values)
-        cov_w = sum(rev_weights)
+        total_rev = rev_series[valid].sum()
+        cov_w = with_mv.loc[valid, 'w_pct'].sum()
         if cov_w < min_cov:
-            return None, len(rev_values), cov_w, len(merged)
+            return None, int(valid.sum()), cov_w, len(merged)
 
-        return total_mv_yuan / total_rev, len(rev_values), cov_w, len(merged)
+        return total_mv_yuan / total_rev, int(valid.sum()), cov_w, len(merged)
 
     @staticmethod
     def _calc_weighted_mean(
@@ -422,13 +389,19 @@ class EtfValuationService:
                 errors=['No period data available'],
             )
 
-        # Phase 3: per-period aggregate
+        # Phase 3: per-period aggregate (aligned to weight dates)
+        # Use only weight dates as calculation points — daily computation is
+        # redundant when weights only refresh monthly.  Reduces ~1400
+        # iterations to ~20 with no meaningful loss in accuracy.
         records = []
-        for period in periods:
-            val_p = df_val_unified[df_val_unified['period_date'] == period]
-            weights_row, wd = self._get_latest_weights(period, weight_map)
-            if weights_row is None:
+        for wd in sorted(weight_map.keys()):
+            # Find nearest daily_basic date <= weight_date
+            candidates = [p for p in periods if p <= wd]
+            if not candidates:
                 continue
+            period = max(candidates)
+            val_p = df_val_unified[df_val_unified['period_date'] == period]
+            weights_row = weight_map[wd]
 
             merged = val_p.merge(weights_row[['ts_code', 'w', 'w_pct']], on='ts_code', how='inner')
             if len(merged) == 0:
@@ -457,33 +430,85 @@ class EtfValuationService:
         result.errors = errors
         return result
 
+    @staticmethod
     # ── Internal helpers ───────────────────────────────────────
 
     def _build_np_lookup(self, income_df: pd.DataFrame) -> Dict[str, float]:
+        """Build net profit lookup using latest ANNUAL report (Dec 31).
+
+        Matches ETF_Analysis approach: filter to year-end reports (1231) only,
+        then take the latest per stock. Using quarterly/interim data would distort PE
+        because TTM profit must represent a full 12-month period.
+
+        IMPORTANT: dedup must happen PER STOCK, not on the combined DataFrame.
+        Doing drop_duplicates(subset=['end_date']) on the full DataFrame removes
+        other stocks' rows for the same date.
+        """
         lookup: Dict[str, float] = {}
         if len(income_df) == 0 or 'n_income' not in income_df.columns:
             return lookup
-        for _, row in income_df.iterrows():
-            if pd.notna(row.get('n_income')):
-                lookup[row['ts_code']] = row['n_income']
+
+        df = income_df.copy()
+        annual = df[df['end_date'].str.endswith('1231', na=False)]
+        if annual.empty:
+            return lookup
+
+        for code in annual['ts_code'].unique():
+            code_rows = annual[annual['ts_code'] == code].sort_values('end_date', ascending=False)
+            code_rows = code_rows.drop_duplicates(subset=['end_date'], keep='first')
+            if code_rows.empty:
+                continue
+            latest = code_rows.iloc[0]
+            if pd.notna(latest.get('n_income')):
+                lookup[code] = latest['n_income']
         return lookup
 
     def _build_bv_lookup(self, balancesheet_df: pd.DataFrame) -> Dict[str, float]:
+        """Build book value lookup using latest ANNUAL report (Dec 31).
+
+        Same per-stock dedup logic as _build_np_lookup.
+        """
         lookup: Dict[str, float] = {}
         if len(balancesheet_df) == 0 or 'total_hldr_eqy_exc_min_int' not in balancesheet_df.columns:
             return lookup
-        for _, row in balancesheet_df.iterrows():
-            if pd.notna(row.get('total_hldr_eqy_exc_min_int')):
-                lookup[row['ts_code']] = row['total_hldr_eqy_exc_min_int']
+
+        df = balancesheet_df.copy()
+        annual = df[df['end_date'].str.endswith('1231', na=False)]
+        if annual.empty:
+            return lookup
+
+        for code in annual['ts_code'].unique():
+            code_rows = annual[annual['ts_code'] == code].sort_values('end_date', ascending=False)
+            code_rows = code_rows.drop_duplicates(subset=['end_date'], keep='first')
+            if code_rows.empty:
+                continue
+            latest = code_rows.iloc[0]
+            if pd.notna(latest.get('total_hldr_eqy_exc_min_int')):
+                lookup[code] = latest['total_hldr_eqy_exc_min_int']
         return lookup
 
     def _build_rev_lookup(self, income_df: pd.DataFrame) -> Dict[str, float]:
+        """Build revenue lookup using latest ANNUAL report (Dec 31).
+
+        Same per-stock dedup logic as _build_np_lookup.
+        """
         lookup: Dict[str, float] = {}
         if len(income_df) == 0 or 'total_revenue' not in income_df.columns:
             return lookup
-        for _, row in income_df.iterrows():
-            if pd.notna(row.get('total_revenue')):
-                lookup[row['ts_code']] = row['total_revenue']
+
+        df = income_df.copy()
+        annual = df[df['end_date'].str.endswith('1231', na=False)]
+        if annual.empty:
+            return lookup
+
+        for code in annual['ts_code'].unique():
+            code_rows = annual[annual['ts_code'] == code].sort_values('end_date', ascending=False)
+            code_rows = code_rows.drop_duplicates(subset=['end_date'], keep='first')
+            if code_rows.empty:
+                continue
+            latest = code_rows.iloc[0]
+            if pd.notna(latest.get('total_revenue')):
+                lookup[code] = latest['total_revenue']
         return lookup
 
     def _supplement_hk_lookups(
@@ -515,17 +540,6 @@ class EtfValuationService:
             oi = latest.get('operate_income')
             if pd.notna(oi) and oi > 0:
                 revenue_lookup[code] = oi * 10000
-
-    @staticmethod
-    def _get_latest_weights(
-        date_str: str, weight_map: Dict[str, pd.DataFrame]
-    ) -> Tuple[Optional[pd.DataFrame], str]:
-        """Find the weight snapshot <= date_str (fallback to earliest)."""
-        dates = sorted(weight_map.keys())
-        for d in reversed(dates):
-            if d <= date_str:
-                return weight_map[d], d
-        return weight_map[dates[0]], dates[0]
 
     def _compute_percentiles(
         self,

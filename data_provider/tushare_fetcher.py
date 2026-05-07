@@ -10,7 +10,7 @@ TushareFetcher - 备用数据源 1 (Priority 2)
 
 流控策略：
 1. 实现"每分钟调用计数器"
-2. 超过免费配额（80次/分）时，强制休眠到下一分钟
+2. 超过配额（500次/分）时，强制休眠到下一分钟
 3. 使用 tenacity 实现指数退避重试
 """
 
@@ -121,23 +121,22 @@ class TushareFetcher(BaseFetcher):
     
     关键策略：
     - 每分钟调用计数器，防止超出配额
-    - 超过 80 次/分钟时强制等待
+    - 超过 500 次/分钟时强制等待
     - 失败后指数退避重试
-    
-    配额说明（Tushare 免费用户）：
-    - 每分钟最多 80 次请求
-    - 每天最多 500 次请求
+
+    配额说明（Tushare 最高配额）：
+    - 每分钟最多 500 次请求
     """
     
     name = "TushareFetcher"
     priority = int(os.getenv("TUSHARE_PRIORITY", "2"))  # 默认优先级，会在 __init__ 中根据配置动态调整
 
-    def __init__(self, rate_limit_per_minute: int = 80):
+    def __init__(self, rate_limit_per_minute: int = 500):
         """
         初始化 TushareFetcher
 
         Args:
-            rate_limit_per_minute: 每分钟最大请求数（默认80，Tushare免费配额）
+            rate_limit_per_minute: 每分钟最大请求数（默认500，Tushare最高配额）
         """
         self.rate_limit_per_minute = rate_limit_per_minute
         self._call_count = 0  # 当前分钟内的调用次数
@@ -1311,6 +1310,157 @@ class TushareFetcher(BaseFetcher):
 
         return None
 
+    def get_index_daily_data(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+    ) -> Optional[pd.DataFrame]:
+        """
+        Fetch index daily OHLCV from Tushare index_daily API.
+
+        Used for ETF volume enrichment: replaces ETF's own trading volume
+        with the underlying index's volume for accurate technical analysis.
+
+        Args:
+            index_code: Index ts_code, e.g. '000016.SH'
+            start_date: Start date in YYYY-MM-DD format
+            end_date: End date in YYYY-MM-DD format
+
+        Returns:
+            DataFrame with STANDARD_COLUMNS, or None on failure.
+            Volume in shares (converted from 手 * 100).
+            Amount in yuan (converted from 千元 * 1000).
+        """
+        if self._api is None:
+            logger.warning("[ETF成交量] Tushare API 未初始化，无法获取指数日线")
+            return None
+
+        try:
+            self._check_rate_limit()
+
+            ts_start = start_date.replace('-', '')
+            ts_end = end_date.replace('-', '')
+
+            logger.debug(
+                "[ETF成交量] 调用 index_daily(ts_code=%s, start=%s, end=%s)",
+                index_code, ts_start, ts_end,
+            )
+
+            df = self._api.index_daily(
+                ts_code=index_code,
+                start_date=ts_start,
+                end_date=ts_end,
+            )
+
+            if df is None or df.empty:
+                logger.warning("[ETF成交量] index_daily 返回空: %s", index_code)
+                return None
+
+            df = df.copy()
+
+            column_mapping = {
+                'trade_date': 'date',
+                'vol': 'volume',
+            }
+            df = df.rename(columns=column_mapping)
+
+            if 'date' in df.columns:
+                df['date'] = pd.to_datetime(df['date'], format='%Y%m%d')
+
+            if 'volume' in df.columns:
+                df['volume'] = df['volume'] * 100
+            if 'amount' in df.columns:
+                df['amount'] = df['amount'] * 1000
+
+            df['code'] = index_code
+
+            keep_cols = ['code'] + STANDARD_COLUMNS
+            existing_cols = [c for c in keep_cols if c in df.columns]
+            df = df[existing_cols]
+
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+
+            logger.info(
+                "[ETF成交量] index_daily 获取成功: %s, rows=%d, range=%s~%s",
+                index_code, len(df),
+                str(df['date'].min().date()), str(df['date'].max().date()),
+            )
+            return df
+
+        except Exception as e:
+            logger.warning("[ETF成交量] index_daily 获取失败 %s: %s", index_code, e)
+            return None
+
+    def get_index_dailybasic(
+        self,
+        index_code: str,
+        trade_date: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch latest index daily basic data from Tushare index_dailybasic API.
+
+        Returns index-level fundamental metrics: turnover_rate, PE, PB, market cap.
+
+        Args:
+            index_code: Index ts_code, e.g. '000016.SH'
+            trade_date: Trade date in YYYYMMDD format, defaults to latest available
+
+        Returns:
+            Dict with keys: trade_date, turnover_rate, turnover_rate_f,
+            pe, pe_ttm, pb, total_mv, float_mv, or None on failure.
+        """
+        if self._api is None:
+            logger.warning("[ETF成交量] Tushare API 未初始化，无法获取指数日常指标")
+            return None
+
+        from .realtime_types import safe_float
+
+        try:
+            self._check_rate_limit()
+
+            kwargs = {"ts_code": index_code}
+            if trade_date:
+                kwargs["trade_date"] = trade_date
+
+            logger.debug(
+                "[ETF成交量] 调用 index_dailybasic(ts_code=%s, trade_date=%s)",
+                index_code, trade_date or "latest",
+            )
+
+            df = self._api.index_dailybasic(**kwargs)
+
+            if df is None or df.empty:
+                logger.warning("[ETF成交量] index_dailybasic 返回空: %s", index_code)
+                return None
+
+            row = df.sort_values("trade_date", ascending=False).iloc[0]
+
+            result = {
+                "trade_date": str(row.get("trade_date", "")),
+                "turnover_rate": safe_float(row.get("turnover_rate")),
+                "turnover_rate_f": safe_float(row.get("turnover_rate_f")),
+                "pe": safe_float(row.get("pe")),
+                "pe_ttm": safe_float(row.get("pe_ttm")),
+                "pb": safe_float(row.get("pb")),
+                "total_mv": safe_float(row.get("total_mv")),
+                "float_mv": safe_float(row.get("float_mv")),
+            }
+
+            logger.info(
+                "[ETF成交量] index_dailybasic 获取成功: %s, turnover_rate_f=%.2f%%, "
+                "PE_TTM=%.2f, PB=%.2f",
+                index_code,
+                result["turnover_rate_f"] or 0,
+                result["pe_ttm"] or 0,
+                result["pb"] or 0,
+            )
+            return result
+
+        except Exception as e:
+            logger.warning("[ETF成交量] index_dailybasic 获取失败 %s: %s", index_code, e)
+            return None
+
     def get_index_weights(self, index_code: str) -> Optional[pd.DataFrame]:
         """
         Fetch all historical weight snapshots for an index via index_weight API.
@@ -1531,7 +1681,7 @@ class TushareFetcher(BaseFetcher):
     def batch_get_stock_balancesheet(
         self, ts_codes: List[str], max_workers: int = 8
     ) -> pd.DataFrame:
-        """Thread-parallel balancesheet fetch."""
+        """Thread-parallel balancesheet fetch (legacy, prefer fetch_balancesheet_vip_for_periods)."""
         if self._api is None or not ts_codes:
             return pd.DataFrame()
 
@@ -1553,6 +1703,77 @@ class TushareFetcher(BaseFetcher):
                 done += 1
                 if done % 20 == 0 or done == len(ts_codes):
                     logger.debug(f"[ETF估值] balancesheet {done}/{len(ts_codes)} ({success_count[0]}成功)")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    # ── VIP 批量接口 (5000+ 积分) ───────────────────────────────────────
+    # income_vip / balancesheet_vip: 按报告期一次性获取全市场A股财务数据
+    # 单次调用返回 ~6000+ 只股票，替代逐只查询，节省 ~93% API 调用
+
+    INCOME_VIP_FIELDS = 'ts_code,end_date,report_type,n_income,total_revenue'
+    BALANCESHEET_VIP_FIELDS = 'ts_code,end_date,report_type,total_hldr_eqy_exc_min_int'
+
+    def fetch_income_vip_for_periods(
+        self, periods: List[str], fields: str = ''
+    ) -> pd.DataFrame:
+        """通过 income_vip 按报告期批量获取全 A 股利润表。
+
+        Args:
+            periods: 报告期列表，如 ['20201231','20211231']
+            fields: 字段列表，默认 INCOME_VIP_FIELDS
+
+        Returns:
+            合并后的 DataFrame，包含所有指定报告期的全市场数据
+        """
+        if self._api is None or not periods:
+            return pd.DataFrame()
+        if not fields:
+            fields = self.INCOME_VIP_FIELDS
+
+        results = []
+        for period in sorted(periods):
+            try:
+                self._check_rate_limit()
+                df = self._api.income_vip(period=period, fields=fields)
+                if df is not None and len(df) > 0:
+                    results.append(df)
+                    logger.debug(f"[ETF估值] income_vip({period}): {len(df)} stocks")
+                else:
+                    logger.warning(f"[ETF估值] income_vip({period}): 返回空")
+            except Exception as e:
+                logger.warning(f"[ETF估值] income_vip({period}) 失败: {e}")
+
+        return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    def fetch_balancesheet_vip_for_periods(
+        self, periods: List[str], fields: str = ''
+    ) -> pd.DataFrame:
+        """通过 balancesheet_vip 按报告期批量获取全 A 股资产负债表。
+
+        Args:
+            periods: 报告期列表，如 ['20201231','20211231']
+            fields: 字段列表，默认 BALANCESHEET_VIP_FIELDS
+
+        Returns:
+            合并后的 DataFrame，包含所有指定报告期的全市场数据
+        """
+        if self._api is None or not periods:
+            return pd.DataFrame()
+        if not fields:
+            fields = self.BALANCESHEET_VIP_FIELDS
+
+        results = []
+        for period in sorted(periods):
+            try:
+                self._check_rate_limit()
+                df = self._api.balancesheet_vip(period=period, fields=fields)
+                if df is not None and len(df) > 0:
+                    results.append(df)
+                    logger.debug(f"[ETF估值] balancesheet_vip({period}): {len(df)} stocks")
+                else:
+                    logger.warning(f"[ETF估值] balancesheet_vip({period}): 返回空")
+            except Exception as e:
+                logger.warning(f"[ETF估值] balancesheet_vip({period}) 失败: {e}")
 
         return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
 

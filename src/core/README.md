@@ -1,0 +1,46 @@
+# src/core/ — 核心业务逻辑
+
+主流程编排、策略信号提取、回测引擎、技术指标计算等核心功能。
+
+## 关键文件
+
+| 文件 | 职责 |
+|------|------|
+| `pipeline.py` | **主分析流水线**：协调数据抓取 → 技术分析 → 新闻搜索 → LLM 分析 → 报告生成 → 通知推送的全流程 |
+| `strategy_signal.py` | **策略信号提取器**：定义 12 个策略的信号规则（均线、MACD、RSI、布林带等），每个策略将 OHLCV 数据转化为 buy/sell/hold 信号 |
+| `strategy_backtest_engine.py` | **策略回测引擎**：对每个策略的历史信号进行前向评估（forward testing），计算胜率、平均收益、最大回撤 |
+| `backtest_engine.py` | **底层回测引擎**：单个买卖建议的前向模拟评估 |
+| `indicators.py` | **技术指标计算**：MA、MACD、RSI、布林带、ATR、斐波那契等 |
+| `market_profile.py` | 大盘画像分析 |
+| `market_review.py` | 大盘回顾生成 |
+| `market_strategy.py` | 市场策略配置 |
+| `debug_report.py` | 调试报告生成器（供 debug_valuation.py 使用） |
+| `trading_calendar.py` | 交易日历：判断交易日、市场开盘状态 |
+| `config_manager.py` | 配置管理器 |
+| `config_registry.py` | 配置注册表 |
+
+## 策略体系
+
+当前 12 个策略，按 mode 分类：
+
+- **full**（信号规则完全可自动化）：bull_trend, ma_golden_cross, volume_breakout, shrink_pullback, bottom_volume, one_yang_three_yin, etf_valuation
+- **partial**（只部分可自动化）：rsi_oversold, macd_divergence, bollinger_support, fibonacci_support, support_resistance
+
+每个策略实现 `SignalExtractor` 接口：
+```
+extract_signals(df, context=None) -> List[SignalResult]
+```
+
+## 设计要点
+
+- **策略信号与回测分离**：`strategy_signal.py` 负责规则逻辑，`strategy_backtest_engine.py` 负责评估
+- **fundamental_context**：ETF 估值等基本面数据通过 context 参数注入策略提取器
+- **中性带（neutral band）**：±2% 默认阈值，避免小额浮动的噪声信号
+
+## Changelog
+
+- 2026-05-07 — pipeline.py: ETF 估值超时 30s → 90s，新增 --rebuild-cache 参数支持全量缓存重建
+- 2026-05-06 — pipeline.py 新增 _enrich_etf_volume_with_index()，ETF 技术分析使用标的指数成交量替换 ETF 自身成交量
+- 2026-05-04 — 新增 EtfValuationExtractor（第 12 策略），扩展 SignalExtractor 接口支持 context
+- 2026-05-04 — StrategyBacktestEngine 新增 fundamental_context 参数传递
+- 2026-04-30 — 新增 strategy_backtest_engine.py，整合策略回测能力

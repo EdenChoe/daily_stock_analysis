@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
+- [文档] 新增项目文档体系：各目录 README.md（实现思路 + changelog）
+- [文档] 新增 3 份设计文档：ETF 估值计算、策略回测系统、Agent 协作系统（docs/architecture/）
+- [文档] AGENTS.md 新增文档维护义务规则，要求 agent 同步维护 README、注释和设计文档
+- [改进] ETF/指数风控精简：RiskAgent 识别到 ETF 或指数时仅执行技术面风控检查（死亡交叉、跌破关键支撑），跳过内幕/业绩/监管/行业/解禁/估值等不适用维度
+- [修复] ETF 技术分析成交量使用标的指数（index_daily）成交量替换 ETF 自身（fund_daily）成交量，解决 ETF 成交量仅反映产品交易热度而非板块真实资金流向的问题
+- [修复] ETF 实时字段（换手率/PE/PB）替换为标的指数（index_dailybasic）数据，解决 ETF 换手率反映产品申赎而非板块活跃度的问题
+- [修复] 策略回测链路同步使用标的指数成交量（DataFetcherManager.enrich_etf_volume_with_index），消除回测与实时分析的数据不一致
+- [改进] ETF 估值超时 30s → 90s，减少因 Tushare 频率限制导致的 income/balancesheet 被跳过
+- [改进] income/balancesheet 增量缓存：首次运行建立本地 JSON 缓存，后续运行只请求缺失日期，大幅减少 API 调用次数
+- [改进] income 获取后新增预算检查点：超预算时跳过 balancesheet 而非全部丢弃，渐进式降级
+- [新功能] --rebuild-cache 参数：放开所有超时限制（3600s），跳过缓存全量重取历史数据，用于首次初始化或缓存修复
+- [改进] Tushare 速率限制默认值 80 → 500（最高配额），匹配高积分等级用户的 API 频次权限
+- [改进] income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口：一次调用获取全 A 股某一报告期数据（~6000 行），按日期循环替代逐只查询，节省 ~93% API 调用量
+- [改进] ETF 估值计算向量化优化：_calc_pe/pb/ps_aggregate 中 .iterrows() 循环替换为 df['ts_code'].map() 向量化操作，+ 权重日期对齐（1394 日→20 月），+ 删除冗余 debug print，计算阶段 186s→4.5s
+
 ## [3.14.1] - 2026-04-26
 
 - [测试] 修正大盘复盘 prompt 测试对“明日交易计划”标题的断言，并同步桌面端版本号，恢复发布 gate。

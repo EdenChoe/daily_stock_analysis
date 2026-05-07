@@ -802,7 +802,12 @@ class Config:
     backtest_min_age_days: int = 14
     backtest_engine_version: str = "v1"
     backtest_neutral_band_pct: float = 2.0
-    
+
+    # === 策略级回测配置 ===
+    enable_strategy_backtest: bool = True
+    strategy_backtest_eval_window_days: int = 30
+    strategy_backtest_timeout_seconds: float = 120.0
+
     # === 日志配置 ===
     log_dir: str = "./logs"  # 日志文件目录
     log_level: str = "INFO"  # 日志级别
@@ -861,9 +866,10 @@ class Config:
 
     # === ETF/Index Valuation Configuration (P0) ===
     enable_etf_valuation: bool = True
-    etf_valuation_timeout_seconds: float = 30.0
+    etf_valuation_timeout_seconds: float = 90.0
     etf_valuation_max_workers: int = 8
     etf_valuation_coverage_threshold: float = 50.0
+    force_rebuild_cache: bool = False  # --rebuild-cache: 跳过所有缓存, 全量重取历史数据
 
     # === Portfolio PR2: import/risk/fx settings ===
     portfolio_risk_concentration_alert_pct: float = 35.0
@@ -881,8 +887,8 @@ class Config:
     akshare_sleep_min: float = 2.0
     akshare_sleep_max: float = 5.0
     
-    # Tushare 每分钟最大请求数（免费配额）
-    tushare_rate_limit_per_minute: int = 80
+    # Tushare 每分钟最大请求数（最高配额）
+    tushare_rate_limit_per_minute: int = 500
     
     # 重试配置
     max_retries: int = 3
@@ -1486,6 +1492,10 @@ class Config:
                 field_name='BACKTEST_NEUTRAL_BAND_PCT',
                 minimum=0.0,
             ),
+            # === 策略级回测配置 ===
+            enable_strategy_backtest=os.getenv('ENABLE_STRATEGY_BACKTEST', 'true').lower() == 'true',
+            strategy_backtest_eval_window_days=parse_env_int(os.getenv('STRATEGY_BACKTEST_EVAL_WINDOW_DAYS'), 30, field_name='STRATEGY_BACKTEST_EVAL_WINDOW_DAYS', minimum=1),
+            strategy_backtest_timeout_seconds=parse_env_float(os.getenv('STRATEGY_BACKTEST_TIMEOUT_SECONDS'), 120.0, field_name='STRATEGY_BACKTEST_TIMEOUT_SECONDS', minimum=1.0),
             log_dir=os.getenv('LOG_DIR', './logs'),
             log_level=os.getenv('LOG_LEVEL', 'INFO'),
             max_workers=parse_env_int(os.getenv('MAX_WORKERS'), 3, field_name='MAX_WORKERS', minimum=1),
@@ -1577,7 +1587,7 @@ class Config:
             enable_etf_valuation=os.getenv('ENABLE_ETF_VALUATION', 'true').lower() == 'true',
             etf_valuation_timeout_seconds=parse_env_float(
                 os.getenv('ETF_VALUATION_TIMEOUT_SECONDS'),
-                30.0,
+                90.0,
                 field_name='ETF_VALUATION_TIMEOUT_SECONDS',
                 minimum=0.0,
             ),

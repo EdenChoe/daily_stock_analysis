@@ -122,3 +122,95 @@ class EtfValuationCache:
 
         fetch_start = date_min if cached_min > date_min else cached_max
         return True, fetch_start, date_max
+
+    # === income / balancesheet cache (dedup by end_date) ===
+
+    def merge_finance_cache(self, ts_code: str, api_name: str, new_df: pd.DataFrame) -> pd.DataFrame:
+        """Merge new income/balancesheet rows into cache, dedup by end_date (keep last)."""
+        cache = self.load_stock_cache(api_name, ts_code)
+        if cache and cache.get('records'):
+            cached_df = pd.DataFrame(cache['records'])
+            combined = pd.concat([cached_df, new_df], ignore_index=True)
+            if 'end_date' in combined.columns:
+                combined = combined.drop_duplicates(subset=['end_date'], keep='last')
+            combined = combined.sort_values('end_date') if 'end_date' in combined.columns else combined
+        else:
+            combined = new_df.sort_values('end_date') if 'end_date' in new_df.columns and len(new_df) > 0 else new_df
+
+        self.save_stock_cache(api_name, ts_code, combined)
+        return combined
+
+    def finance_missing_range(
+        self, ts_code: str, api_name: str, date_min: str, date_max: str
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """
+        Check if income/balancesheet cache covers the requested date range (by end_date).
+
+        Returns: (need_fetch, fetch_start, fetch_end)
+        """
+        cache = self.load_stock_cache(api_name, ts_code)
+        if not cache or not cache.get('records'):
+            return True, date_min, date_max
+
+        cached = pd.DataFrame(cache['records'])
+        if 'end_date' not in cached.columns or len(cached) == 0:
+            return True, date_min, date_max
+
+        cached_dates = pd.to_datetime(cached['end_date']).sort_values()
+        cached_min = cached_dates.iloc[0].strftime('%Y%m%d')
+        cached_max = cached_dates.iloc[-1].strftime('%Y%m%d')
+
+        if cached_min <= date_min and cached_max >= date_max:
+            return False, None, None
+
+        fetch_start = date_min if cached_min > date_min else cached_max
+        return True, fetch_start, date_max
+
+
+class IndexValuationCache:
+    """Index-level result cache.
+
+    Caches the final EtfValuationService.calculate() output per index code.
+    Avoids re-fetching all constituent stocks and recalculation on same-day runs.
+
+    File: data/etf_valuation_cache/index_result/{index_code}.json
+    TTL: same-day only (date-based invalidation).
+    """
+
+    def __init__(self, cache_dir: Optional[Path] = None) -> None:
+        self.cache_dir = (Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR) / "index_result"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _cache_path(self, index_code: str) -> Path:
+        safe = index_code.replace('.', '_')
+        return self.cache_dir / f"{safe}.json"
+
+    def get(self, index_code: str) -> Optional[Dict[str, Any]]:
+        """Return cached index valuation if it exists and is from today."""
+        path = self._cache_path(index_code)
+        if not path.exists():
+            return None
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, IOError):
+            return None
+
+        # TTL check: same-day only
+        cached_date = data.get("cache_date", "")
+        today = datetime.now().strftime("%Y%m%d")
+        if cached_date != today:
+            return None
+
+        return data.get("result")
+
+    def save(self, index_code: str, result: Dict[str, Any]) -> None:
+        """Save index valuation result to cache with today's date."""
+        path = self._cache_path(index_code)
+        data = {
+            "index_code": index_code,
+            "cache_date": datetime.now().strftime("%Y%m%d"),
+            "result": result,
+        }
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, default=str)

@@ -1035,7 +1035,91 @@ class DataFetcherManager:
         elapsed = time.time() - request_start
         logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")
         raise DataFetchError(error_summary)
-    
+
+    def enrich_etf_volume_with_index(
+        self, df: pd.DataFrame, code: str, stock_name: str = ""
+    ) -> pd.DataFrame:
+        """
+        Replace ETF's own volume/amount with underlying index data.
+
+        Fail-open: returns original df unchanged on any error.
+        """
+        if not _is_etf_code(code):
+            return df
+        if df is None or df.empty:
+            return df
+        if 'date' not in df.columns or 'volume' not in df.columns:
+            return df
+
+        try:
+            tushare_fetcher = None
+            for fetcher in self._fetchers:
+                if hasattr(fetcher, 'resolve_etf_index') and fetcher.is_available():
+                    tushare_fetcher = fetcher
+                    break
+
+            if tushare_fetcher is None:
+                logger.warning(
+                    "[ETF成交量] %s(%s) 无可用的 Tushare 数据源",
+                    stock_name, code,
+                )
+                return df
+
+            resolved = tushare_fetcher.resolve_etf_index(code)
+            if resolved is None:
+                logger.warning(
+                    "[ETF成交量] %s(%s) 无法解析为标的指数",
+                    stock_name, code,
+                )
+                return df
+
+            index_code, index_name, _ = resolved
+            dates = pd.to_datetime(df['date'])
+            start_date = dates.min().strftime('%Y-%m-%d')
+            end_date = dates.max().strftime('%Y-%m-%d')
+
+            index_df = tushare_fetcher.get_index_daily_data(
+                index_code=index_code,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+            if index_df is None or index_df.empty:
+                return df
+
+            index_df['_dk'] = index_df['date'].dt.strftime('%Y-%m-%d')
+            vol_lookup = dict(zip(index_df['_dk'], index_df['volume']))
+            amt_lookup = {}
+            if 'amount' in index_df.columns:
+                amt_lookup = dict(zip(index_df['_dk'], index_df['amount']))
+
+            df = df.copy()
+            df['_dk'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+
+            replaced = 0
+            for idx in df.index:
+                dk = df.at[idx, '_dk']
+                if dk in vol_lookup:
+                    df.at[idx, 'volume'] = vol_lookup[dk]
+                    if dk in amt_lookup:
+                        df.at[idx, 'amount'] = amt_lookup[dk]
+                    replaced += 1
+
+            df = df.drop(columns=['_dk'])
+
+            logger.info(
+                "[ETF成交量] %s(%s) 成交量替换完成: %d/%d 条使用标的指数 %s 数据",
+                stock_name, code, replaced, len(df), index_name,
+            )
+            return df
+
+        except Exception as e:
+            logger.warning(
+                "[ETF成交量] %s(%s) 成交量增强失败: %s",
+                stock_name, code, e,
+            )
+            return df
+
     @property
     def available_fetchers(self) -> List[str]:
         """返回可用数据源名称列表"""
@@ -2517,7 +2601,7 @@ class DataFetcherManager:
         if not _is_etf_code(stock_code):
             return None
 
-        budget = budget_seconds if budget_seconds is not None else getattr(config, 'etf_valuation_timeout_seconds', 30.0)
+        budget = budget_seconds if budget_seconds is not None else getattr(config, 'etf_valuation_timeout_seconds', 90.0)
         start_ts = time.time()
 
         tushare_fetcher = None
@@ -2538,6 +2622,18 @@ class DataFetcherManager:
                 logger.info(f"[ETF估值] {stock_code} 无法解析为指数")
                 return None
             index_code, index_name, etf_type = resolved
+
+            # 1.5. Check index-level result cache (same-day)
+            # --rebuild-cache 跳过索引级缓存
+            force_rebuild = getattr(config, 'force_rebuild_cache', False)
+            from src.services.etf_valuation_cache import IndexValuationCache
+            idx_cache = IndexValuationCache()
+            if not force_rebuild:
+                cached_result = idx_cache.get(index_code)
+                if cached_result is not None:
+                    logger.info(f"[ETF估值] {stock_code}({index_name}) 索引级缓存命中 (今日)")
+                    cached_result['source_chain'] = [{'provider': 'index_valuation_cache', 'result': 'hit', 'duration_ms': 0}]
+                    return cached_result
 
             elapsed = time.time() - start_ts
             if elapsed > budget:
@@ -2585,7 +2681,10 @@ class DataFetcherManager:
             cached_dfs = []
             missing = []
             for code in fetch_codes:
-                need_fetch, fetch_start, fetch_end = cache.daily_basic_missing_range(code, date_min, date_max)
+                if force_rebuild:
+                    need_fetch, fetch_start, fetch_end = True, date_min, date_max
+                else:
+                    need_fetch, fetch_start, fetch_end = cache.daily_basic_missing_range(code, date_min, date_max)
                 if need_fetch:
                     missing.append((code, fetch_start, fetch_end))
                 else:
@@ -2635,11 +2734,96 @@ class DataFetcherManager:
                 income_df = pd.DataFrame()
                 balancesheet_df = pd.DataFrame()
             else:
-                # income (A-share only)
-                income_df = tushare_fetcher.batch_get_stock_income(a_codes, max_workers=max_workers) if a_codes else pd.DataFrame()
+                # ── income via VIP (全市场批量) ───────────────────────
+                start_year = int(date_min[:4]) - 1
+                end_year = int(date_max[:4])
+                all_periods = [f'{y}1231' for y in range(start_year, end_year + 1)]
 
-                # balancesheet (A-share only)
-                balancesheet_df = tushare_fetcher.batch_get_stock_balancesheet(a_codes, max_workers=max_workers) if a_codes else pd.DataFrame()
+                # 确定缺失的报告期（用第一只 A 股作为采样）
+                missing_periods_income: List[str] = []
+                if force_rebuild:
+                    missing_periods_income = list(all_periods)
+                elif a_codes:
+                    sample = cache.load_stock_cache('income', a_codes[0])
+                    cached_set = set()
+                    if sample and sample.get('records'):
+                        for r in sample['records']:
+                            ed = r.get('end_date', '')
+                            if ed.endswith('1231'):
+                                cached_set.add(ed)
+                    missing_periods_income = [p for p in all_periods if p not in cached_set]
+
+                if missing_periods_income:
+                    logger.info(
+                        f"[ETF估值] income_vip: {len(missing_periods_income)} 个报告期 → "
+                        f"{len(a_codes) if a_codes else 0} 只成分股"
+                    )
+                    fetched = tushare_fetcher.fetch_income_vip_for_periods(missing_periods_income)
+                    if len(fetched) > 0:
+                        for code in a_codes:
+                            subset = fetched[fetched['ts_code'] == code]
+                            if len(subset) > 0:
+                                cache.merge_finance_cache(code, 'income', subset)
+                else:
+                    logger.info(f"[ETF估值] income 全量缓存命中 ({len(all_periods)} 个报告期)")
+
+                # 从 per-stock 缓存加载所需数据
+                cached_income = []
+                for code in a_codes:
+                    entry = cache.load_stock_cache('income', code)
+                    if entry and entry.get('records'):
+                        df_c = pd.DataFrame(entry['records'])
+                        df_c = df_c[(df_c['end_date'] >= date_min) & (df_c['end_date'] <= date_max)]
+                        if len(df_c) > 0:
+                            cached_income.append(df_c)
+                income_df = pd.concat(cached_income, ignore_index=True) if cached_income else pd.DataFrame()
+
+                elapsed = time.time() - start_ts
+                if elapsed > budget:
+                    logger.warning(
+                        f"[ETF估值] {stock_code} income 后耗时 {elapsed:.1f}s 超过预算 {budget}s, "
+                        f"跳过 balancesheet, 仅基于 daily_basic+income 计算"
+                    )
+                    balancesheet_df = pd.DataFrame()
+                else:
+                    # ── balancesheet via VIP (全市场批量) ─────────────────
+                    missing_periods_bs: List[str] = []
+                    if force_rebuild:
+                        missing_periods_bs = list(all_periods)
+                    elif a_codes:
+                        sample = cache.load_stock_cache('balancesheet', a_codes[0])
+                        cached_set = set()
+                        if sample and sample.get('records'):
+                            for r in sample['records']:
+                                ed = r.get('end_date', '')
+                                if ed.endswith('1231'):
+                                    cached_set.add(ed)
+                        missing_periods_bs = [p for p in all_periods if p not in cached_set]
+
+                    if missing_periods_bs:
+                        logger.info(
+                            f"[ETF估值] balancesheet_vip: {len(missing_periods_bs)} 个报告期 → "
+                            f"{len(a_codes) if a_codes else 0} 只成分股"
+                        )
+                        fetched = tushare_fetcher.fetch_balancesheet_vip_for_periods(missing_periods_bs)
+                        if len(fetched) > 0:
+                            for code in a_codes:
+                                subset = fetched[fetched['ts_code'] == code]
+                                if len(subset) > 0:
+                                    cache.merge_finance_cache(code, 'balancesheet', subset)
+                    else:
+                        logger.info(f"[ETF估值] balancesheet 全量缓存命中 ({len(all_periods)} 个报告期)")
+
+                    # 从 per-stock 缓存加载所需数据
+                    cached_bs = []
+                    for code in a_codes:
+                        entry = cache.load_stock_cache('balancesheet', code)
+                        if entry and entry.get('records'):
+                            df_c = pd.DataFrame(entry['records'])
+                            df_c = df_c[(df_c['end_date'] >= date_min) & (df_c['end_date'] <= date_max)]
+                            if len(df_c) > 0:
+                                cached_bs.append(df_c)
+                    balancesheet_df = pd.concat(cached_bs, ignore_index=True) if cached_bs else pd.DataFrame()
 
             # hk_fina_indicator for HK stocks
             hk_fina_df = pd.DataFrame()
@@ -2672,13 +2856,18 @@ class DataFetcherManager:
                 f"耗时={duration_ms}ms"
             )
 
-            return {
+            result_dict = {
                 'status': 'ok',
                 'valuation': result.to_dict(),
                 'source_chain': [{'provider': 'tushare_etf_valuation', 'result': 'ok', 'duration_ms': duration_ms}],
                 'errors': result.errors,
                 'elapsed_ms': duration_ms,
             }
+
+            # Save to index-level cache for same-day reuse
+            idx_cache.save(index_code, result_dict)
+
+            return result_dict
 
         except Exception as e:
             duration_ms = int((time.time() - start_ts) * 1000)
