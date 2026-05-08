@@ -2,9 +2,9 @@
 """Debug script: ETF valuation + strategy backtest, end-to-end.
 
 Usage:
-  python debug_valuation.py              # default: 588790
-  python debug_valuation.py 159262       # custom ETF code
-  python debug_valuation.py 159262 --force-refetch  # skip stock cache
+  python debug/debug_valuation.py              # default: 588790
+  python debug/debug_valuation.py 159262       # custom ETF code
+  python debug/debug_valuation.py 159262 --force-refetch  # skip stock cache
 
 This bypasses the full main.py pipeline (no LLM, no agent) and runs
 only the valuation calculation + strategy backtest logic for fast iteration.
@@ -19,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 
 # Ensure src is on path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))  # project root
 
 logging.basicConfig(
     level=logging.DEBUG,

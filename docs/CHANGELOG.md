@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
+- [文档] 完善多个目录 README（apps/dsa-web、apps/dsa-desktop、docs、.claude/skills、api/middlewares），补充四部分结构要求到 AGENTS.md
+- [文档] AGENTS.md 仓库速览新增 debug/、patch/、templates/、static/、strategies/ 目录说明，明确 debug/ 为临时脚本非生产流程
+- [chore] debug_valuation.py 从根目录移入 debug/，修正 sys.path 指向项目根目录；debug/README.md 明确定位为 Agent 手搓临时验证脚本
 - [文档] 新增项目文档体系：各目录 README.md（实现思路 + changelog）
 - [文档] 新增 3 份设计文档：ETF 估值计算、策略回测系统、Agent 协作系统（docs/architecture/）
 - [文档] AGENTS.md 新增文档维护义务规则，要求 agent 同步维护 README、注释和设计文档
@@ -23,9 +26,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] income/balancesheet 增量缓存：首次运行建立本地 JSON 缓存，后续运行只请求缺失日期，大幅减少 API 调用次数
 - [改进] income 获取后新增预算检查点：超预算时跳过 balancesheet 而非全部丢弃，渐进式降级
 - [新功能] --rebuild-cache 参数：放开所有超时限制（3600s），跳过缓存全量重取历史数据，用于首次初始化或缓存修复
+- [chore] 新建 debug/ 目录，统一管理临时调试脚本（bench_valuation.py 等），含 README
 - [改进] Tushare 速率限制默认值 80 → 500（最高配额），匹配高积分等级用户的 API 频次权限
 - [改进] income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口：一次调用获取全 A 股某一报告期数据（~6000 行），按日期循环替代逐只查询，节省 ~93% API 调用量
 - [改进] ETF 估值计算向量化优化：_calc_pe/pb/ps_aggregate 中 .iterrows() 循环替换为 df['ts_code'].map() 向量化操作，+ 权重日期对齐（1394 日→20 月），+ 删除冗余 debug print，计算阶段 186s→4.5s
+- [修复] PE 改为 TTM 季度去累计法（中国会计准则累计利润→单季度→TTM），替代原年度法，PE 分位值与 Wind 对齐
+- [修复] PB/PS 分位点 look-ahead bias 修复：权重日期按期间匹配财报，PB/PS 分位点不再趋同
+- [改进] RSI 技术指标从 Cutler SMA 改为 Wilder EMA 平滑（α=1/N），与 Wind/Wilder 标准方法一致
+- [改进] 移除 1Y 分位窗口，估值分位仅保留 3Y/5Y/ALL
+- [修复] Agent 报告中核心结论被截断（`analysis_summary` 220→400 字符，`one_sentence` 回退 60→120 字符），DecisionAgent 提示词新增字符限制说明
+- [新功能] 指数分级估值指标配置：按指数类型（上证50→PB、沪深300→PE、科创50→PS）自动确定主要估值指标，报告/提示词/通知中突出显示主要指标并提供指数专属指导
+- [新功能] 新增 `src/services/index_indicator_config.py` 指数估值指标配置表，支持 21 种指数分类的子串匹配
+- [改进] Agent 编排器 specialist 模式下 Intel/Risk/Skills 并行执行（ThreadPoolExecutor），Technical 先行驱动技能路由，Decision 最后汇总，~8-15% 耗时节省
+- [修复] 港股 hk_fina_indicator 单位错误：total_market_cap 和 operate_income 实际为元（非万元），修复 3 处 ×10000 的过度转换，含港股 ETF 的 PE/PB/PS 估值恢复正常
+- [新功能] Tushare 数据源全面优先：实时行情/量比/资金流向/龙虎榜/板块成分全部可由 Tushare 提供，新增 get_belong_board() / get_capital_flow() / get_dragon_tiger_flag() 方法，绕开东财反爬限制
+- [改进] Tushare 错误处理增强：@retry 装饰器加入 RateLimitError 支持限流自动重试；新增 _release_rate_limit_slot() 修复 API 失败消耗配额计数器
+- [改进] LLM 错误处理增强：llm_adapter.py / analyzer.py 对同模型实现 3 次重试（RateLimitError / APIConnectionError / APITimeoutError），指数退避 2s→4s→8s，避免瞬时错误导致整体失败
+- [改进] deepseek-v4-flash/v4-pro 加入 _AUTO_THINKING_MODELS，识别为默认开启 thinking 的模型，避免重复发送 extra_body 导致 400
+- [修复] DecisionAgent 报告 `one_sentence` 被 LLM 截断：提示词字符限制强化（30→50 chars + 示例），post_process 新增后处理截断保护（one_sentence≤100、analysis_summary≤400、risk_warning≤150、key_points≤60），`call_with_tools` 新增 `max_tokens=8192` 参数避免思考模式耗尽输出预算
+- [修复] Agent 模式报告缺少 ETF 估值表：`_agent_result_to_analysis_result` 新增 `fundamental_context` 参数，构建 `market_snapshot` 供 `_append_etf_valuation` 读取
+- [修复] Agent 模式报告出现全空"当日行情"表格：移除 `_append_market_snapshot` 方法及全部调用点，Agent 模式下无 OHLCV 实时数据
+- [改进] LLM prompt 打印日志注释：不再将 prompt 长度/预览/完整内容输出到 INFO/DEBUG 级别
 
 ## [3.14.1] - 2026-04-26
 

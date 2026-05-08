@@ -6,8 +6,8 @@
 
 | 文件 | 职责 |
 |------|------|
-| `base.py` | **基类与接口**：定义 `DataFetcher` 抽象类、`DataFetcherManager` 调度器、股票代码标准化 |
-| `tushare_fetcher.py` | **Tushare 数据源**：主要数据源，提供 OHLCV、财务数据、指数权重、ETF 持仓等 |
+| `base.py` | **基类与接口**：定义 `DataFetcher` 抽象类、`DataFetcherManager` 调度器、股票代码标准化、Tushare 优先数据流（资金流向/龙虎榜） |
+| `tushare_fetcher.py` | **Tushare 数据源**：主要数据源，提供 OHLCV、财务数据、指数权重、ETF 持仓、板块成分、资金流向、龙虎榜等 |
 | `akshare_fetcher.py` | **AkShare 数据源**：免费开源数据源，作为主要 fallback |
 | `baostock_fetcher.py` | **BaoStock 数据源**：证券宝数据源 |
 | `efinance_fetcher.py` | **EFinance 数据源**：东方财富数据 |
@@ -36,6 +36,10 @@ DataFetcherManager
 
 ## Changelog
 
+- 2026-05-08 — base.py 新增 Tushare 优先数据流：_try_tushare_capital_flow / _try_tushare_dragon_tiger，资金流向/龙虎榜优先走 Tushare，失败回退 akshare
+- 2026-05-08 — tushare_fetcher.py 新增 get_belong_board() / get_capital_flow() / get_dragon_tiger_flag()，板块成分/资金流向/龙虎榜全部可由 Tushare 提供
+- 2026-05-08 — tushare_fetcher.py 新增 _release_rate_limit_slot()，API 失败后退还配额计数器
+- 2026-05-08 — tushare_fetcher.py @retry 装饰器加入 RateLimitError，限流时自动指数退避重试
 - 2026-05-07 — tushare_fetcher.py: income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口，节省 ~93% API 调用
 - 2026-05-07 — tushare_fetcher.py: 速率限制默认值 80 → 500（最高配额）
 - 2026-05-07 — base.py get_etf_valuation(): income/balancesheet 增量缓存 + 中间预算检查点 + force_rebuild_cache 跳过缓存逻辑

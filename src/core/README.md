@@ -39,6 +39,7 @@ extract_signals(df, context=None) -> List[SignalResult]
 
 ## Changelog
 
+- 2026-05-08 — pipeline.py `_agent_result_to_analysis_result` 新增 `fundamental_context` 参数，构建 `market_snapshot` 供 Agent 模式报告使用
 - 2026-05-07 — pipeline.py: ETF 估值超时 30s → 90s，新增 --rebuild-cache 参数支持全量缓存重建
 - 2026-05-06 — pipeline.py 新增 _enrich_etf_volume_with_index()，ETF 技术分析使用标的指数成交量替换 ETF 自身成交量
 - 2026-05-04 — 新增 EtfValuationExtractor（第 12 策略），扩展 SignalExtractor 接口支持 context
