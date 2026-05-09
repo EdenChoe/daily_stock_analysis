@@ -4,7 +4,6 @@ Backtest tools — read-only tools exposing backtest summaries to the agent.
 
 Tools:
 - get_skill_backtest_summary: skill-scoped stats when available, otherwise an explicit unsupported/info response
-- get_strategy_backtest_summary: legacy alias of the overall summary tool
 - get_stock_backtest_summary: backtest results for a specific stock
 """
 
@@ -27,76 +26,67 @@ def _get_backtest_service():
 
 
 # ============================================================
-# get_skill_backtest_summary / get_strategy_backtest_summary
+# get_skill_backtest_summary
 # ============================================================
 
-def _serialize_overall_backtest_summary(summary: dict, eval_window_days: int) -> dict:
-    """Return the public overall-summary payload exposed to the agent."""
-    return {
-        "scope": summary.get("scope", "overall"),
-        "eval_window_days": summary.get("eval_window_days", eval_window_days),
-        "total_evaluations": summary.get("total_evaluations", 0),
-        "completed_count": summary.get("completed_count", 0),
-        "win_rate_pct": summary.get("win_rate_pct"),
-        "direction_accuracy_pct": summary.get("direction_accuracy_pct"),
-        "avg_stock_return_pct": summary.get("avg_stock_return_pct"),
-        "avg_simulated_return_pct": summary.get("avg_simulated_return_pct"),
-        "stop_loss_trigger_rate": summary.get("stop_loss_trigger_rate"),
-        "take_profit_trigger_rate": summary.get("take_profit_trigger_rate"),
-        "advice_breakdown": summary.get("advice_breakdown"),
-        "computed_at": summary.get("computed_at"),
-    }
-
-
-def _handle_get_overall_backtest_summary(eval_window_days: int = 30) -> dict:
-    """Get the overall backtest summary for the full analysis corpus."""
-    try:
-        svc = _get_backtest_service()
-        summary = svc.get_summary(scope="overall", code=None, eval_window_days=eval_window_days)
-        if summary is None:
-            return {"info": "No backtest summary available. Backtest may not have been run yet."}
-        return _serialize_overall_backtest_summary(summary, eval_window_days)
-    except Exception:
-        logger.warning("[backtest_tools] get_overall_backtest_summary error", exc_info=True)
-        return {"error": "Failed to retrieve backtest summary."}
-
-
 def _handle_get_skill_backtest_summary(skill_id: str = "", eval_window_days: int = 30) -> dict:
-    """Get a skill-scoped backtest summary when real per-skill stats exist."""
+    """Get a skill-scoped backtest summary from strategy-level backtest data."""
+    logger.info("[BACKTEST-TOOL-CALL] get_skill_backtest_summary 被调用 | skill_id=%s | eval_window_days=%s", skill_id, eval_window_days)
     if not skill_id:
+        logger.info("[BACKTEST-TOOL-CALL] get_skill_backtest_summary 结果: skill_id 为空, 返回不支持")
         return {
             "supported": False,
             "error": "skill_id is required. Use get_strategy_backtest_summary for overall metrics.",
         }
 
     try:
-        svc = _get_backtest_service()
-        summary = svc.get_skill_summary(skill_id, eval_window_days=eval_window_days)
-        if summary is None:
+        from src.services.strategy_backtest_service import StrategyBacktestService
+        from src.core.strategy_signal import STRATEGY_DISPLAY_NAMES
+
+        svc = StrategyBacktestService()
+        summaries = svc.get_all_summaries_for_skill(skill_id, eval_window_days=eval_window_days)
+        if not summaries:
+            logger.info("[BACKTEST-TOOL-CALL] get_skill_backtest_summary 结果: 无策略级回测数据 (skill_id=%s)", skill_id)
             return {
                 "skill_id": skill_id,
                 "supported": False,
-                "info": "Skill-scoped backtest summaries are not available yet.",
+                "info": f"No strategy-level backtest data found for skill '{skill_id}'. Run analysis with ENABLE_STRATEGY_BACKTEST=true first.",
             }
+
+        # Aggregate across stocks
+        total_evals = sum(s.get("total_evaluations", 0) for s in summaries)
+        total_weight = sum(s.get("total_evaluations", 1) for s in summaries)
+        weighted_wr = sum(
+            s.get("win_rate_pct", 50) * s.get("total_evaluations", 1) for s in summaries
+        ) / total_weight if total_weight > 0 else None
+        weighted_ret = sum(
+            (s.get("avg_return_pct") or 0) * s.get("total_evaluations", 1) for s in summaries
+        ) / total_weight if total_weight > 0 else None
+
+        logger.info("[BACKTEST-TOOL-CALL] get_skill_backtest_summary 结果: %d stocks, total_evals=%d, win_rate=%.1f%%",
+                    len(summaries), total_evals, weighted_wr or 0)
+
         return {
-            "scope": "skill",
             "skill_id": skill_id,
+            "skill_name": STRATEGY_DISPLAY_NAMES.get(skill_id, skill_id),
             "supported": True,
-            "eval_window_days": summary.get("eval_window_days", eval_window_days),
-            "total_evaluations": summary.get("total_evaluations", 0),
-            "completed_count": summary.get("completed_count", 0),
-            "win_rate": summary.get("win_rate"),
-            "direction_accuracy": summary.get("direction_accuracy"),
-            "avg_return": summary.get("avg_return"),
-            "win_rate_pct": summary.get("win_rate_pct"),
-            "direction_accuracy_pct": summary.get("direction_accuracy_pct"),
-            "avg_stock_return_pct": summary.get("avg_stock_return_pct"),
-            "avg_simulated_return_pct": summary.get("avg_simulated_return_pct"),
-            "computed_at": summary.get("computed_at"),
+            "stock_count": len(summaries),
+            "total_evaluations": total_evals,
+            "win_rate_pct": round(weighted_wr, 2) if weighted_wr is not None else None,
+            "avg_return_pct": round(weighted_ret, 2) if weighted_ret is not None else None,
+            "per_stock": [
+                {
+                    "code": s["code"],
+                    "win_rate_pct": s.get("win_rate_pct"),
+                    "avg_return_pct": s.get("avg_return_pct"),
+                    "total_evaluations": s.get("total_evaluations", 0),
+                }
+                for s in summaries
+            ],
         }
     except Exception:
         logger.warning("[backtest_tools] get_skill_backtest_summary error", exc_info=True)
-        return {"error": "Failed to retrieve backtest summary."}
+        return {"error": "Failed to retrieve strategy-level backtest summary."}
 
 
 get_skill_backtest_summary_tool = ToolDefinition(
@@ -122,25 +112,6 @@ get_skill_backtest_summary_tool = ToolDefinition(
         ),
     ],
     handler=_handle_get_skill_backtest_summary,
-    category="data",
-)
-
-
-get_strategy_backtest_summary_tool = ToolDefinition(
-    name="get_strategy_backtest_summary",
-    description=(
-        "Legacy alias returning the overall backtest performance summary without triggering new backtests."
-    ),
-    parameters=[
-        ToolParameter(
-            name="eval_window_days",
-            type="integer",
-            description="Evaluation window in days (default: 30). How many trading days after signal to evaluate.",
-            required=False,
-            default=30,
-        ),
-    ],
-    handler=_handle_get_overall_backtest_summary,
     category="data",
 )
 
@@ -240,6 +211,5 @@ get_stock_backtest_summary_tool = ToolDefinition(
 
 ALL_BACKTEST_TOOLS = [
     get_skill_backtest_summary_tool,
-    get_strategy_backtest_summary_tool,
     get_stock_backtest_summary_tool,
 ]

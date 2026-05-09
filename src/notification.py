@@ -608,7 +608,6 @@ class NotificationService(
                     "",
                 ])
 
-                self._append_market_snapshot(report_lines, result)
                 self._append_etf_valuation(report_lines, result)
 
                 # 核心看点
@@ -703,10 +702,15 @@ class NotificationService(
                 
                 # 风险提示
                 if hasattr(result, 'risk_warning') and result.risk_warning:
-                    report_lines.extend([
-                        f"⚠️ **风险提示**：{result.risk_warning}",
-                        "",
-                    ])
+                    report_lines.append(f"⚠️ **风险提示**：{result.risk_warning}")
+                    # 风控接管时追加说明
+                    if hasattr(result, 'decision_type') and result.decision_type == 'sell' and '风控' in str(result.risk_warning):
+                        report_lines.append(
+                            "> 本次分析中风控系统因检测到高风险信号，主动下调了最终建议等级。"
+                            "风控接管意味着当前风险信号尚未消化，整体评估趋于保守，"
+                            "建议等待风险因素缓解后再重新评估介入时机。"
+                        )
+                    report_lines.append("")
                 
                 # 数据来源说明
                 if hasattr(result, 'search_performed') and result.search_performed:
@@ -921,8 +925,43 @@ class NotificationService(
                         "",
                     ])
 
-                self._append_market_snapshot(report_lines, result)
                 self._append_etf_valuation(report_lines, result)
+
+                # ========== 策略决策依据 ==========
+                rationale = dashboard.get("strategy_rationale", {})
+                if rationale:
+                    report_lines.extend([
+                        f"### 策略决策依据",
+                        "",
+                    ])
+                    skills = rationale.get("skills_used", [])
+                    if skills:
+                        skill_count = rationale.get("skill_count", len(skills))
+                        report_lines.append(f"**本次调用 {skill_count} 个策略**：")
+                        report_lines.append("")
+                        report_lines.append("| 策略 | 信号 | 置信度 |")
+                        report_lines.append("|------|------|--------|")
+                        signal_map = {
+                            "strong_buy": "强烈买入", "buy": "买入", "hold": "持有",
+                            "sell": "卖出", "strong_sell": "强烈卖出",
+                        }
+                        for s in skills:
+                            sig = signal_map.get(s.get("signal", ""), s.get("signal", "N/A"))
+                            conf_pct = int((s.get("confidence") or 0) * 100)
+                            report_lines.append(f"| {s['name']} | {sig} | {conf_pct}% |")
+                        report_lines.append("")
+
+                    ws = rationale.get("weighted_score")
+                    if ws is not None:
+                        report_lines.append(f"**综合评分**: {ws}/5.0（多策略共识强度，越高越一致）")
+                        report_lines.append("")
+
+                    backtest = rationale.get("backtest_history")
+                    if backtest:
+                        report_lines.append("**策略历史回测表现**：")
+                        report_lines.append("")
+                        report_lines.append(backtest)
+                        report_lines.append("")
 
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
@@ -946,7 +985,7 @@ class NotificationService(
                         report_lines.extend([
                             f"**{labels['ma_alignment_label']}**: {trend_data.get('ma_alignment', 'N/A')} | "
                             f"{labels['bullish_alignment_label']}: {is_bullish} | "
-                            f"{labels['trend_strength_label']}: {trend_data.get('trend_score', 'N/A')}/100",
+                            f"{labels['trend_strength_label']}: {trend_data.get('trend_score', 'N/A')}",
                             "",
                         ])
                     # 价格位置
@@ -1398,7 +1437,6 @@ class NotificationService(
             "",
         ]
 
-        self._append_market_snapshot(lines, result)
         self._append_etf_valuation(lines, result)
 
         # 核心决策（一句话）
@@ -1506,37 +1544,6 @@ class NotificationService(
             return raw_source
         return mapping[normalize_report_language(language)]
 
-    def _append_market_snapshot(self, lines: List[str], result: AnalysisResult) -> None:
-        snapshot = getattr(result, 'market_snapshot', None)
-        if not snapshot:
-            return
-
-        report_language = self._get_report_language(result)
-        labels = get_report_labels(report_language)
-
-        lines.extend([
-            f"### 📈 {labels['market_snapshot_heading']}",
-            "",
-            f"| {labels['close_label']} | {labels['prev_close_label']} | {labels['open_label']} | {labels['high_label']} | {labels['low_label']} | {labels['change_pct_label']} | {labels['change_amount_label']} | {labels['amplitude_label']} | {labels['volume_label']} | {labels['amount_label']} |",
-            "|------|------|------|------|------|-------|-------|------|--------|--------|",
-            f"| {snapshot.get('close', 'N/A')} | {snapshot.get('prev_close', 'N/A')} | "
-            f"{snapshot.get('open', 'N/A')} | {snapshot.get('high', 'N/A')} | "
-            f"{snapshot.get('low', 'N/A')} | {snapshot.get('pct_chg', 'N/A')} | "
-            f"{snapshot.get('change_amount', 'N/A')} | {snapshot.get('amplitude', 'N/A')} | "
-            f"{snapshot.get('volume', 'N/A')} | {snapshot.get('amount', 'N/A')} |",
-        ])
-
-        if "price" in snapshot:
-            display_source = self._get_source_display_name(snapshot.get('source', 'N/A'), report_language)
-            lines.extend([
-                "",
-                f"| {labels['current_price_label']} | {labels['volume_ratio_label']} | {labels['turnover_rate_label']} | {labels['source_label']} |",
-                "|-------|------|--------|----------|",
-                f"| {snapshot.get('price', 'N/A')} | {snapshot.get('volume_ratio', 'N/A')} | "
-                f"{snapshot.get('turnover_rate', 'N/A')} | {display_source} |",
-            ])
-
-        lines.append("")
 
     def _append_etf_valuation(self, lines: List[str], result: AnalysisResult) -> None:
         """Append ETF/index valuation block to report lines (P0)."""
@@ -1550,40 +1557,94 @@ class NotificationService(
 
         cur = etf_val.get('current', {})
         idx_name = etf_val.get('index_name', '')
+        idx_category = etf_val.get('index_category', '')
+        primary = etf_val.get('primary_indicator', '')
+        ind_reason = etf_val.get('indicator_reason', '')
         pct = etf_val.get('percentiles', {})
+
+        # Collect metrics in display order: primary first
+        metric_order = [primary] if primary else []
+        for m in ['PE_TTM', 'PB', 'PS', 'ROE']:
+            if m != primary:
+                metric_order.append(m)
+
+        # Format current values
+        def _fmt_cur(m: str) -> str:
+            v = cur.get(m)
+            if v is None:
+                return '--'
+            if m == 'PE_TTM':
+                return f'{v:.1f}'
+            if m == 'PB':
+                return f'{v:.2f}'
+            if m == 'PS':
+                return f'{v:.1f}'
+            if m == 'ROE':
+                return f'{v:.1f}%'
+            return str(v)
+
+        # Build percentile data
+        windows = ['3Y', '5Y', 'ALL']
+        has_any_pct = any(
+            m in pct and any(pct[m].get(w, {}).get('percentile') is not None for w in windows)
+            for m in ['PE_TTM', 'PB', 'PS']
+        )
 
         lines.extend([
             "### 📊 指数估值分析",
             "",
-            f"| PE_TTM | PB | PS | ROE | 所属指数 |",
-            "|--------|----|----|-----|---------|",
         ])
+        if idx_name:
+            lines.append(f"**{idx_name}**（{idx_category}）" if idx_category else f"**{idx_name}**")
+            lines.append("")
 
-        pe_s = f"{cur.get('PE_TTM', '--'):.1f}" if cur.get('PE_TTM') else '--'
-        pb_s = f"{cur.get('PB', '--'):.2f}" if cur.get('PB') else '--'
-        ps_s = f"{cur.get('PS', '--'):.1f}" if cur.get('PS') else '--'
-        roe_s = f"{cur.get('ROE', '--'):.1f}%" if cur.get('ROE') else '--'
-        lines.append(f"| {pe_s} | {pb_s} | {ps_s} | {roe_s} | {idx_name} |")
-        lines.append("")
-
-        if pct:
+        if has_any_pct:
+            # Comprehensive table: current + 3Y/5Y/ALL + historical range
+            hdr = "| 指标 | 当前值 | 3年分位 | 5年分位 | 全历史分位 | 历史区间(低→高) |"
+            sep = "|------|--------|---------|---------|-----------|----------------|"
+            lines.extend([hdr, sep])
+            for metric in metric_order:
+                if metric == 'ROE':
+                    continue  # ROE has no percentiles
+                cur_s = _fmt_cur(metric)
+                mp = pct.get(metric, {})
+                vals = []
+                his_lo = '--'
+                his_hi = '--'
+                for w in windows:
+                    info = mp.get(w, {}) or {}
+                    p_val = info.get('percentile')
+                    if p_val is not None:
+                        zone = info.get('zone', '')
+                        vals.append(f"{p_val:.0f}%（{zone}）")
+                        # Use ALL window for historical range
+                        if w == 'ALL':
+                            lo = info.get('min')
+                            hi = info.get('max')
+                            if lo is not None and hi is not None:
+                                his_lo = f'{lo:.2f}'
+                                his_hi = f'{hi:.2f}'
+                    else:
+                        vals.append('--')
+                while len(vals) < 3:
+                    vals.append('--')
+                label = f"★ **{metric}**" if metric == primary else f"  {metric}"
+                his = f"{his_lo} → {his_hi}" if his_lo != '--' else '--'
+                lines.append(f"| {label} | {cur_s} | {vals[0]} | {vals[1]} | {vals[2]} | {his} |")
+        else:
+            # Simple current-values-only table (no percentile data)
             lines.extend([
-                "**分位点:**",
-                "",
-                "| 指标 | 1年 | 3年 | 5年 | 全历史 |",
-                "|------|-----|-----|-----|--------|",
+                "| 指标 | 当前值 |",
+                "|------|--------|",
             ])
-            for metric in ['PE_TTM', 'PB', 'PS']:
-                if metric in pct and pct[metric]:
-                    vals = []
-                    for w in ['1Y', '3Y', '5Y', 'ALL']:
-                        info = pct[metric].get(w, {})
-                        if info.get('percentile') is not None:
-                            zone = info.get('zone', '')
-                            vals.append(f"{info['percentile']:.0f}%{zone}")
-                        else:
-                            vals.append('--')
-                    lines.append(f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |")
+            for metric in metric_order:
+                cur_s = _fmt_cur(metric)
+                label = f"★ **{metric}**" if metric == primary else metric
+                lines.append(f"| {label} | {cur_s} |")
+
+        lines.append("")
+        if primary and ind_reason:
+            lines.append(f"> **{idx_category or idx_name}** 以 **{primary}** 为主要估值指标：{ind_reason}")
             lines.append("")
 
     def _should_use_image_for_channel(

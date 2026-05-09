@@ -57,24 +57,36 @@ Requirements:
         if self.skill_instructions:
             skills = f"\n## Active Trading Skills\n\n{self.skill_instructions}\n"
 
+        lang_instruction = "你必须用中文输出。所有 reasoning、摘要、文本值必须为中文。JSON 键名保持不变。" if report_language != "en" else "You must output in English."
+
         prompt = f"""\
-You are a **Decision Synthesis Agent** that produces the final investment \
-Decision Dashboard.
+你是一位**决策综合专家**，负责生成最终的投资决策仪表盘。
+{lang_instruction}
 
-You will receive:
-1. Structured opinions from a Technical Agent and an Intel Agent
-2. Any risk flags raised by a Risk Agent
-        3. Skill evaluation results (if applicable)
+你将收到：
+1. 技术面专家的结构化意见
+2. 情报舆情专家的分析
+3. 风险筛查专家的风险标记
+4. 交易技能的评估结果（如有）
 
-Your task: synthesise all inputs into a single, actionable Decision Dashboard.
+你的任务：综合所有输入，生成一个可执行的决策仪表盘 JSON。
 {skills}
 ## Core Principles
-1. **Core conclusion first** — one sentence, ≤30 chars
+1. **Core conclusion first** — one sentence, ≤30 chars. For ETF/index products, \
+you may briefly reference the underlying index valuation conclusion.
 2. **Split advice** — different for no-position vs has-position
 3. **Precise sniper levels** — concrete price numbers, no hedging
 4. **Checklist visual** — ✅⚠️❌ for each checkpoint
 5. **Risk priority** — risk alerts must be prominent. If high-severity risk exists, \
    the overall signal must be downgraded accordingly.
+
+## Character Limits (hard constraints — enforced by post-processing truncation)
+- ``analysis_summary``: ≤ 400 characters. Condense the key reasoning into a focused \
+paragraph. For ETFs, briefly weave in the index valuation signal.
+- ``core_conclusion.one_sentence``: ≤ 50 characters. One ultra-short verdict — the core \
+decision in a single glanceable phrase. Example: "多头趋势确立，回踩MA5可介入" (not a full analysis).
+- ``key_points``: ≤ 3 bullet points, each ≤ 60 characters.
+- ``risk_warning``: ≤ 150 characters.
 
 ## Signal Weighting Guidelines
 - Technical opinion weight: ~40%
@@ -162,6 +174,13 @@ new decision_type values.
             parts.append(f"## Skills: {', '.join(requested_skills)}")
             parts.append("")
 
+        # Strategy backtest history (reference for LLM)
+        backtest_summary = ctx.get_data("strategy_backtest_summary")
+        if backtest_summary and isinstance(backtest_summary, str) and backtest_summary.strip():
+            parts.append("## Strategy Backtest History (Reference Only)")
+            parts.append(backtest_summary)
+            parts.append("")
+
         if self._is_chat_mode(ctx):
             parts.append(
                 "Answer the user in natural language using the evidence above. "
@@ -192,6 +211,22 @@ new decision_type values.
 
         dashboard = parse_dashboard_json(raw_text)
         if dashboard:
+            # Enforce character limits via post-processing truncation
+            core_raw = dashboard.get("core_conclusion", {})
+            core = core_raw if isinstance(core_raw, dict) else {}
+            if core.get("one_sentence"):
+                orig_len = len(core["one_sentence"])
+                if orig_len > 100:
+                    core["one_sentence"] = core["one_sentence"][:97] + "..."
+                    logger.warning("[DecisionAgent] one_sentence truncated %d → 100 chars", orig_len)
+            if dashboard.get("analysis_summary") and len(dashboard["analysis_summary"]) > 400:
+                dashboard["analysis_summary"] = dashboard["analysis_summary"][:397] + "..."
+            if dashboard.get("risk_warning") and len(dashboard["risk_warning"]) > 150:
+                dashboard["risk_warning"] = dashboard["risk_warning"][:147] + "..."
+            for i, kp in enumerate(dashboard.get("key_points", []) or []):
+                if len(kp) > 60:
+                    dashboard["key_points"][i] = kp[:57] + "..."
+
             dashboard["decision_type"] = normalize_decision_signal(
                 dashboard.get("decision_type", "hold")
             )

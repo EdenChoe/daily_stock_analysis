@@ -1,3 +1,4 @@
+"""测试 Akshare 实时行情数据源的日志输出功能，包括新浪和腾讯的实时端点。"""
 import logging
 
 import pytest

@@ -2,18 +2,21 @@
 """
 AgentOrchestrator — multi-agent pipeline coordinator.
 
-Manages the lifecycle of specialised agents (Technical → Intel → Risk →
-Specialist → Decision) for a single stock analysis run.
+Manages the lifecycle of specialised agents for a single stock analysis run.
 
-Modes:
-- ``quick``   : Technical only → Decision (fastest, ~2 LLM calls)
-- ``standard``: Technical → Intel → Decision (default)
-- ``full``    : Technical → Intel → Risk → Decision
-- ``specialist``: Technical → Intel → Risk → specialist evaluation → Decision
+Execution flow by mode:
+- ``quick``   : Technical → Decision (fastest, ~2 LLM calls)
+- ``standard``: Technical → Decision
+- ``full``    : Technical → Decision (intel/risk run in parallel group)
+- ``specialist``: Technical → {Intel | Risk | skill_1 | skill_2 | ...} → Decision
+  The agents in {} run concurrently via ThreadPoolExecutor after Technical
+  completes, since each writes to distinct context keys. Decision runs last
+  to consume all aggregated opinions.
 
 The orchestrator:
 1. Seeds an :class:`AgentContext` with the user query and stock code
-2. Runs agents sequentially, passing the shared context
+2. Runs technical first (its opinion drives skill routing), then executes
+   all non-decision agents concurrently, finally runs decision to aggregate
 3. Collects :class:`StageResult` from each agent
 4. Produces a unified :class:`OrchestratorResult` with the final dashboard
 
@@ -29,6 +32,7 @@ import inspect
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -442,6 +446,87 @@ class AgentOrchestrator:
                     parse_dashboard=parse_dashboard,
                 )
 
+            # --- Parallel group: after technical, run intel/risk/skills
+            # concurrently before decision.  Each agent writes to distinct
+            # ctx keys so no locking is required (GIL list.append is atomic). ---
+            if index >= 1 and agent.agent_name != "decision":
+                # Eagerly build specialist agents (need technical opinion)
+                if (
+                    self.mode == "specialist"
+                    and not specialist_agents_inserted
+                ):
+                    specialist_agents = self._build_specialist_agents(ctx)
+                    self._skill_agent_names = {a.agent_name for a in specialist_agents}
+                    specialist_agents_inserted = True
+                    if specialist_agents:
+                        for i, a in enumerate(agents):
+                            if a.agent_name == "decision":
+                                agents[i:i] = specialist_agents
+                                break
+
+                # Gather all non-decision agents for parallel execution
+                parallel_agents: List[Any] = []
+                while index < len(agents) and agents[index].agent_name != "decision":
+                    parallel_agents.append(agents[index])
+                    index += 1
+
+                if parallel_agents:
+                    remaining = (
+                        max(0.0, timeout_s - elapsed_s)
+                        if timeout_s else None
+                    )
+                    parallel_results = self._run_parallel_group(
+                        parallel_agents, ctx, remaining, progress_callback,
+                    )
+                    for result in parallel_results:
+                        stats.record_stage(result)
+                        all_tool_calls.extend(
+                            tc for tc in (result.meta.get("tool_calls_log") or [])
+                        )
+                        models_used.extend(
+                            result.meta.get("models_used") or []
+                        )
+                        # Non-critical stages degrade gracefully
+                        if result.status == StageStatus.FAILED:
+                            agent_name = result.stage_name
+                            non_critical = (
+                                agent_name in ("intel", "risk")
+                                or agent_name in getattr(self, "_skill_agent_names", set())
+                            )
+                            if not non_critical:
+                                logger.error(
+                                    "[Orchestrator] critical parallel stage '%s' failed: %s",
+                                    agent_name, result.error,
+                                )
+                                return OrchestratorResult(
+                                    success=False,
+                                    error=f"Stage '{agent_name}' failed: {result.error}",
+                                    stats=stats,
+                                    total_tokens=stats.total_tokens,
+                                    tool_calls_log=all_tool_calls,
+                                )
+
+                    elapsed_s = time.time() - t0
+                    if timeout_s and elapsed_s >= timeout_s:
+                        logger.error(
+                            "[Orchestrator] pipeline timed out after parallel group"
+                        )
+                        if progress_callback:
+                            progress_callback({
+                                "type": "pipeline_timeout",
+                                "stage": "parallel_group",
+                                "elapsed": round(elapsed_s, 2),
+                                "timeout": timeout_s,
+                            })
+                        return self._build_timeout_result(
+                            stats, all_tool_calls, models_used,
+                            elapsed_s, timeout_s,
+                            ctx=ctx, parse_dashboard=parse_dashboard,
+                        )
+
+                continue
+
+            # Keep original specialist insertion as fallback (quick mode)
             if (
                 self.mode == "specialist"
                 and agent.agent_name == "decision"
@@ -457,6 +542,14 @@ class AgentOrchestrator:
             # Aggregate skill opinions before the decision agent
             if agent.agent_name == "decision" and getattr(self, "_skill_agent_names", None):
                 self._aggregate_skill_opinions(ctx)
+
+            agent_max = getattr(agent, 'max_steps', '?')
+            logger.info(
+                "[ORCH-STAGE] agent=%s max_steps=%s budget=%.0fs elapsed=%.1fs",
+                agent.agent_name, agent_max,
+                timeout_s - elapsed_s if timeout_s else -1,
+                elapsed_s,
+            )
 
             if progress_callback:
                 progress_callback({
@@ -477,10 +570,18 @@ class AgentOrchestrator:
                 timeout_seconds=remaining_timeout_s,
             )
             stats.record_stage(result)
+            stage_tools = len(result.meta.get("tool_calls_log") or [])
+            stage_models = result.meta.get("models_used") or []
+            logger.info(
+                "[ORCH-STAGE-DONE] agent=%s ok=%s tools=%d models=%s duration=%.1fs",
+                agent.agent_name, result.success, stage_tools,
+                ",".join(stage_models) if stage_models else "-",
+                time.time() - (t0 + elapsed_s),
+            )
             all_tool_calls.extend(
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
-            models_used.extend(result.meta.get("models_used", []))
+            models_used.extend(stage_models)
 
             elapsed_s = time.time() - t0
             if timeout_s and elapsed_s >= timeout_s:
@@ -576,6 +677,67 @@ class AgentOrchestrator:
             model=model_str,
             stats=stats,
         )
+
+    # -----------------------------------------------------------------
+    # Parallel stage execution
+    # -----------------------------------------------------------------
+
+    def _run_parallel_group(
+        self,
+        agents: list,
+        ctx: AgentContext,
+        timeout_seconds: Optional[float],
+        progress_callback: Optional[Callable] = None,
+    ) -> List[StageResult]:
+        """Run multiple agents concurrently via ThreadPoolExecutor.
+
+        Each agent gets the full remaining budget as its individual timeout.
+        Results are collected in completion order.
+        """
+        results: List[StageResult] = []
+
+        def _run_one(agent: Any) -> StageResult:
+            name = agent.agent_name
+            agent_max = getattr(agent, 'max_steps', '?')
+            logger.info(
+                "[ORCH-STAGE] agent=%s max_steps=%s (parallel group)",
+                name, agent_max,
+            )
+            if progress_callback:
+                progress_callback({
+                    "type": "stage_start",
+                    "stage": name,
+                    "message": f"Starting {name} analysis...",
+                })
+            t0 = time.time()
+            result = self._run_stage_agent(
+                agent, ctx,
+                progress_callback=progress_callback,
+                timeout_seconds=timeout_seconds,
+            )
+            stage_tools = len(result.meta.get("tool_calls_log") or [])
+            stage_models = result.meta.get("models_used") or []
+            logger.info(
+                "[ORCH-STAGE-DONE] agent=%s ok=%s tools=%d models=%s duration=%.1fs (parallel)",
+                name, result.success, stage_tools,
+                ",".join(stage_models) if stage_models else "-",
+                time.time() - t0,
+            )
+            if progress_callback:
+                progress_callback({
+                    "type": "stage_done",
+                    "stage": name,
+                    "status": result.status.value,
+                    "duration": result.duration_s,
+                })
+            return result
+
+        with ThreadPoolExecutor(max_workers=len(agents)) as pool:
+            futures = {pool.submit(_run_one, a): a for a in agents}
+            for f in as_completed(futures):
+                results.append(f.result())
+
+        return results
 
     # -----------------------------------------------------------------
     # Agent chain construction
@@ -675,6 +837,7 @@ class AgentOrchestrator:
                     "signal": consensus.signal,
                     "confidence": consensus.confidence,
                     "reasoning": consensus.reasoning,
+                    "raw_data": consensus.raw_data,
                 })
                 logger.info(
                     "[Orchestrator] skill consensus: signal=%s confidence=%.2f",
@@ -706,12 +869,22 @@ class AgentOrchestrator:
             ctx.meta["skills_requested"] = requested_skills or []
             ctx.meta["strategies_requested"] = requested_skills or []
             ctx.meta["report_language"] = normalize_report_language(context.get("report_language", "zh"))
+            ctx.meta["is_index_etf"] = bool(context.get("is_index_etf"))
+            if ctx.meta["is_index_etf"]:
+                logger.debug(
+                    "[Orchestrator] _build_context: is_index_etf=True for %s (%s)",
+                    ctx.stock_code, ctx.stock_name,
+                )
 
             # Pre-populate data fields that the caller already has
             for data_key in ("realtime_quote", "daily_history", "chip_distribution",
-                             "trend_result", "news_context"):
+                             "trend_result", "news_context", "fundamental_context"):
                 if context.get(data_key):
                     ctx.set_data(data_key, context[data_key])
+
+            # Inject strategy backtest summary if available
+            if context.get("stock_code"):
+                self._inject_strategy_backtest(ctx, context["stock_code"])
 
         # Try to extract stock code from the query text
         if not ctx.stock_code:
@@ -721,6 +894,60 @@ class AgentOrchestrator:
             ctx.meta["report_language"] = "zh"
 
         return ctx
+
+    @staticmethod
+    def _inject_strategy_backtest(ctx: AgentContext, stock_code: str) -> None:
+        """Query strategy backtest summaries and inject into ctx.data.
+
+        The data will be picked up by BaseAgent._inject_cached_data() and
+        included in every specialist agent's prompt automatically.
+        """
+        try:
+            from src.services.strategy_backtest_service import StrategyBacktestService
+            svc = StrategyBacktestService()
+            summaries = svc.get_all_summaries(stock_code)
+            active = [s for s in summaries if s.get("total_evaluations", 0) > 0]
+            if not active:
+                logger.debug("[Orchestrator] %s: no strategy backtest data available", stock_code)
+                return
+
+            # Build a compact markdown table for prompt injection
+            lines = [
+                "## Strategy Backtest History",
+                "",
+                "| Strategy | Mode | Signals | Win Rate | Avg Return | Max Drawdown | Sharpe |",
+                "|----------|------|---------|----------|------------|--------------|--------|",
+            ]
+            for s in active:
+                sid = s.get("id", s.get("strategy_id", ""))
+                name = s.get("name", sid)
+                mode = s.get("mode", "")
+                signals = s.get("total_evaluations", 0)
+                win_rate = f"{s['win_rate_pct']:.1f}%" if s.get("win_rate_pct") is not None else "N/A"
+                avg_ret = f"{s['avg_return_pct']:.2f}%" if s.get("avg_return_pct") is not None else "N/A"
+                max_dd = f"{s['max_drawdown_pct']:.1f}%" if s.get("max_drawdown_pct") is not None else "N/A"
+                sharpe = f"{s['sharpe_ratio']:.2f}" if s.get("sharpe_ratio") is not None else "N/A"
+                lines.append(f"| {name} | {mode} | {signals} | {win_rate} | {avg_ret} | {max_dd} | {sharpe} |")
+
+            # Top-3 recommendation hint
+            scored = []
+            for s in active:
+                sharpe_val = s.get("sharpe_ratio") or 0
+                win_val = (s.get("win_rate_pct") or 0) / 100
+                composite = sharpe_val * 0.5 + win_val * 0.5
+                scored.append((composite, s))
+            scored.sort(reverse=True)
+            top3 = scored[:3]
+            if top3:
+                lines.append("")
+                lines.append("**Top strategies by composite score (Sharpe×0.5 + WinRate×0.5):**")
+                lines.append(", ".join(f"{s.get('name', s.get('id', ''))}(score={c:.2f})" for c, s in top3))
+
+            backtest_text = "\n".join(lines)
+            ctx.set_data("strategy_backtest_summary", backtest_text)
+            logger.info("[Orchestrator] %s: injected %d strategy backtest summaries", stock_code, len(active))
+        except Exception as exc:
+            logger.warning("[Orchestrator] failed to inject strategy backtest for %s: %s", stock_code, exc)
 
     @staticmethod
     def _fallback_summary(ctx: AgentContext) -> str:
@@ -869,7 +1096,7 @@ class AgentOrchestrator:
         )
         if not analysis_summary:
             analysis_summary = f"多 Agent 未生成完整仪表盘，当前按{_signal_to_operation(decision_type)}处理。"
-        analysis_summary = _truncate_text(analysis_summary, 220)
+        analysis_summary = _truncate_text(analysis_summary, 400)
 
         trend_prediction = _first_non_empty_text(
             payload.get("trend_prediction"),
@@ -961,7 +1188,7 @@ class AgentOrchestrator:
             intelligence["latest_news"] = latest_news
 
         if not core.get("one_sentence"):
-            core["one_sentence"] = _truncate_text(analysis_summary, 60)
+            core["one_sentence"] = _truncate_text(analysis_summary, 120)
         if not core.get("time_sensitivity"):
             core["time_sensitivity"] = "本周内"
         if not core.get("signal_type"):
@@ -988,6 +1215,11 @@ class AgentOrchestrator:
                 data_perspective = built_data_perspective
         if data_perspective:
             dashboard_block["data_perspective"] = data_perspective
+
+        # Inject strategy rationale
+        strategy_rationale = self._build_strategy_rationale(ctx)
+        if strategy_rationale:
+            dashboard_block["strategy_rationale"] = strategy_rationale
 
         dashboard_block["core_conclusion"] = core
         dashboard_block["intelligence"] = intelligence
@@ -1125,6 +1357,44 @@ class AgentOrchestrator:
 
         return data_perspective
 
+    def _build_strategy_rationale(
+        self,
+        ctx: AgentContext,
+    ) -> Optional[Dict[str, Any]]:
+        """Build structured strategy rationale for the report."""
+        consensus_data = ctx.get_data("skill_consensus")
+        backtest_summary = ctx.get_data("strategy_backtest_summary")
+
+        result: Dict[str, Any] = {}
+
+        if consensus_data and consensus_data.get("raw_data"):
+            raw = consensus_data["raw_data"]
+            result["consensus_signal"] = consensus_data["signal"]
+            result["weighted_score"] = raw.get("weighted_score")
+            result["skill_count"] = raw.get("skill_count")
+
+            individual = raw.get("individual_signals", {})
+            skills_used = []
+            for agent_name, info in individual.items():
+                skill_id = agent_name.replace("skill_", "").replace("agent_", "")
+                display = skill_id
+                if self.skill_manager is not None:
+                    skill_obj = self.skill_manager.get(skill_id)
+                    if skill_obj is not None:
+                        display = skill_obj.display_name
+                skills_used.append({
+                    "name": display,
+                    "skill_id": skill_id,
+                    "signal": info.get("signal"),
+                    "confidence": info.get("confidence"),
+                })
+            result["skills_used"] = skills_used
+
+        if backtest_summary and isinstance(backtest_summary, str) and backtest_summary.strip():
+            result["backtest_history"] = backtest_summary
+
+        return result if result else None
+
     def _collect_risk_alerts(
         self,
         ctx: AgentContext,
@@ -1251,15 +1521,16 @@ class AgentOrchestrator:
 
         adjustment = str(risk_raw.get("signal_adjustment") or "").lower()
         has_high_flag = any(str(flag.get("severity", "")).lower() == "high" for flag in ctx.risk_flags)
+        has_medium_flag = any(str(flag.get("severity", "")).lower() in ("medium", "high") for flag in ctx.risk_flags)
         veto_buy = bool(risk_raw.get("veto_buy")) or adjustment == "veto" or has_high_flag
 
         current_signal = normalize_decision_signal(dashboard.get("decision_type", "hold"))
         new_signal = current_signal
         if veto_buy and current_signal == "buy":
             new_signal = "hold"
-        elif adjustment == "downgrade_one":
+        elif adjustment == "downgrade_one" and has_medium_flag:
             new_signal = _downgrade_signal(current_signal, steps=1)
-        elif adjustment == "downgrade_two":
+        elif adjustment == "downgrade_two" and has_high_flag:
             new_signal = _downgrade_signal(current_signal, steps=2)
 
         if new_signal == current_signal:
@@ -1293,7 +1564,8 @@ class AgentOrchestrator:
             core = dashboard_block.get("core_conclusion")
             if isinstance(core, dict):
                 signal_type = {
-                    "buy": "🟡持有观望",
+                    "strong_buy": "🟢买入信号",
+                    "buy": "🟢买入信号",
                     "hold": "🟡持有观望",
                     "sell": "🔴卖出信号",
                 }.get(new_signal, "⚠️风险警告")
@@ -1320,17 +1592,19 @@ class AgentOrchestrator:
         for opinion in reversed(ctx.opinions):
             if opinion.agent_name == "decision":
                 opinion.signal = new_signal
+                opinion.confidence = min(1.0, max(0.0, dashboard.get("sentiment_score", 50) / 100.0))
                 if isinstance(dashboard.get("analysis_summary"), str):
                     opinion.reasoning = dashboard["analysis_summary"]
                 opinion.raw_data = dashboard
                 break
 
         logger.info(
-            "[Orchestrator] risk override applied: %s -> %s (adjustment=%s, high_flag=%s)",
+            "[Orchestrator] risk override applied: %s -> %s (adjustment=%s, high_flag=%s, medium_flag=%s)",
             current_signal,
             new_signal,
             adjustment or ("veto" if veto_buy else "none"),
             has_high_flag,
+            has_medium_flag,
         )
 
     @staticmethod
@@ -1443,7 +1717,7 @@ def _adjust_sentiment_score(score: int, signal: str) -> int:
     bands = {
         "buy": (60, 79),
         "hold": (40, 59),
-        "sell": (0, 39),
+        "sell": (20, 39),
     }
     low, high = bands.get(signal, (0, 100))
     return max(low, min(high, score))

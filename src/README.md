@@ -36,9 +36,15 @@
 
 ## Changelog
 
+- 2026-05-09 — stock_analyzer.py: `_analyze_volume()` 新增 volume_ratio_5d 异常值守卫 (0.01-100.0)，超出范围回退为 1.0，防止混合来源成交量单位导致虚假缩量信号
+- 2026-05-09 — notification.py: 风控接管时追加解释文案，说明降级原因和对整体评估的保守影响
+- 2026-05-09 — storage.py: record_llm_usage() 改为通过 _run_write_transaction() 写入，统一走 SQLite BEGIN IMMEDIATE + retry，消除绕过已有重试机制导致的 database lock 错误（5-15 次/轮）
+- 2026-05-09 — repositories/backtest_repo.py: upsert_summary() 改为通过 _run_write_transaction() 写入，消除回测汇总 upsert 路径的 SQLite lock 并发竞争
+- 2026-05-09 — config.py 新增 `tushare_daily_basic_max_concurrency` 配置，默认跟随 MAX_WORKERS，全量重建时降为 2
 - 2026-05-07 — ETF 估值计算优化: 向量化替代 iterrows() + 权重日期对齐 + 删除 debug print，计算阶段 186s→4.5s（97%降低）
 - 2026-05-07 — ETF 估值数据获取优化: income/balancesheet 改用 VIP 全市场批量接口，API 调用量降低 ~93%
 - 2026-05-07 — ETF 估值缓存增强: income/balancesheet 增量缓存 + 预算检查点 + --rebuild-cache 全量重建
+- 2026-05-08 — 新增 IndexValuationRecordCache 持久化记录缓存 + --full-recalculate 参数：增量获取数据 + 全量计算 + 放开超时
 - 2026-05-04 — 新增 ETF 估值分位策略（etf_valuation），扩展 SignalExtractor 接口支持 fundamental_context
 - 2026-04-30 — P0 ETF/指数估值分析集成，新增 EtfValuationService
 - 2026-04-29 — 初始提交，日股分析系统上线

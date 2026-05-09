@@ -283,7 +283,7 @@ class BacktestResult(Base):
     analysis_history_id = Column(
         Integer,
         ForeignKey('analysis_history.id'),
-        nullable=False,
+        nullable=True,
         index=True,
     )
 
@@ -298,6 +298,9 @@ class BacktestResult(Base):
     # 状态
     eval_status = Column(String(16), nullable=False, default='pending')
     evaluated_at = Column(DateTime, default=datetime.now, index=True)
+
+    # 策略标识（策略级回测：bull_trend, ma_golden_cross 等；为 None 时表示 LLM 建议回测）
+    strategy_id = Column(String(32), nullable=True, index=True, default=None)
 
     # 建议快照（避免未来分析字段变化导致回测不可解释）
     operation_advice = Column(String(20))
@@ -335,6 +338,7 @@ class BacktestResult(Base):
             'analysis_history_id',
             'eval_window_days',
             'engine_version',
+            'strategy_id',
             name='uix_backtest_analysis_window_version',
         ),
         Index('ix_backtest_code_date', 'code', 'analysis_date'),
@@ -348,7 +352,7 @@ class BacktestSummary(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
 
-    scope = Column(String(16), nullable=False, index=True)  # overall/stock
+    scope = Column(String(16), nullable=False, index=True)  # overall/stock/strategy
     code = Column(String(16), index=True)
 
     eval_window_days = Column(Integer, nullable=False, default=10)
@@ -692,6 +696,9 @@ class DatabaseManager:
         # 创建所有表
         Base.metadata.create_all(self._engine)
 
+        # 迁移：为 backtest_results 添加 strategy_id 列（SQLite 不支持 ALTER TABLE ADD COLUMN IF NOT EXISTS）
+        self._migrate_backtest_results_add_strategy_id()
+
         self._initialized = True
         logger.info(f"数据库初始化完成: {db_url}")
 
@@ -730,6 +737,120 @@ class DatabaseManager:
                 logger.debug("数据库引擎已清理")
         except Exception as e:
             logger.warning(f"清理数据库引擎时出错: {e}")
+
+    def _migrate_backtest_results_add_strategy_id(self) -> None:
+        """Add strategy_id column and make analysis_history_id nullable for existing databases."""
+        if self._engine.dialect.name != "sqlite":
+            return
+        import sqlite3
+        db_url = str(self._engine.url).replace("sqlite:///", "")
+        if not db_url.startswith("/"):
+            db_url = "/" + db_url
+        try:
+            with sqlite3.connect(db_url) as conn:
+                cursor = conn.cursor()
+                cursor.execute("PRAGMA table_info(backtest_results)")
+                columns = {row[1]: row[3] for row in cursor.fetchall()}
+
+                migrations_done = []
+
+                # 1. Add strategy_id column if missing
+                if "strategy_id" not in columns:
+                    cursor.execute(
+                        "ALTER TABLE backtest_results ADD COLUMN strategy_id VARCHAR(32)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS ix_backtest_results_strategy_id ON backtest_results(strategy_id)"
+                    )
+                    migrations_done.append("strategy_id column")
+
+                # 2. Make analysis_history_id nullable (SQLite requires table rebuild)
+                # notnull is at index 3 of PRAGMA table_info
+                cursor.execute("PRAGMA table_info(backtest_results)")
+                ah_notnull = any(
+                    row[3] for row in cursor.fetchall() if row[1] == "analysis_history_id"
+                )
+                if ah_notnull:
+                    cursor.execute("PRAGMA foreign_keys=OFF")
+                    cursor.execute("BEGIN")
+
+                    cursor.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name='backtest_results_new'"
+                    )
+                    if cursor.fetchone():
+                        cursor.execute("DROP TABLE backtest_results_new")
+
+                    cursor.execute("""
+                        CREATE TABLE backtest_results_new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            analysis_history_id INTEGER,
+                            code VARCHAR(10) NOT NULL,
+                            analysis_date DATE,
+                            eval_window_days INTEGER NOT NULL,
+                            engine_version VARCHAR(10) NOT NULL,
+                            strategy_id VARCHAR(32),
+                            eval_status VARCHAR(20) NOT NULL DEFAULT 'error',
+                            evaluated_at TIMESTAMP,
+                            operation_advice VARCHAR(20),
+                            position_recommendation VARCHAR(20),
+                            start_price FLOAT,
+                            end_close FLOAT,
+                            max_high FLOAT,
+                            min_low FLOAT,
+                            stock_return_pct FLOAT,
+                            direction_expected VARCHAR(10),
+                            direction_correct BOOLEAN,
+                            outcome VARCHAR(20),
+                            stop_loss FLOAT,
+                            take_profit FLOAT,
+                            hit_stop_loss BOOLEAN,
+                            hit_take_profit BOOLEAN,
+                            first_hit VARCHAR(20),
+                            first_hit_date DATE,
+                            first_hit_trading_days INTEGER,
+                            simulated_entry_price FLOAT,
+                            simulated_exit_price FLOAT,
+                            simulated_exit_reason VARCHAR(50),
+                            simulated_return_pct FLOAT,
+                            context_snapshot TEXT
+                        )
+                    """)
+
+                    src_cols = [
+                        "id", "analysis_history_id", "code", "analysis_date",
+                        "eval_window_days", "engine_version", "strategy_id",
+                        "eval_status", "evaluated_at", "operation_advice",
+                        "position_recommendation", "start_price", "end_close",
+                        "max_high", "min_low", "stock_return_pct",
+                        "direction_expected", "direction_correct", "outcome",
+                        "stop_loss", "take_profit", "hit_stop_loss",
+                        "hit_take_profit", "first_hit", "first_hit_date",
+                        "first_hit_trading_days", "simulated_entry_price",
+                        "simulated_exit_price", "simulated_exit_reason",
+                        "simulated_return_pct",
+                    ]
+                    dest_cols = ", ".join(src_cols)
+                    src_list = ", ".join(src_cols)
+                    cursor.execute(f"""
+                        INSERT INTO backtest_results_new ({dest_cols})
+                        SELECT {src_list} FROM backtest_results
+                    """)
+                    cursor.execute("DROP TABLE backtest_results")
+                    cursor.execute("ALTER TABLE backtest_results_new RENAME TO backtest_results")
+                    cursor.execute("CREATE INDEX IF NOT EXISTS ix_backtest_results_code ON backtest_results(code)")
+                    cursor.execute("CREATE INDEX IF NOT EXISTS ix_backtest_results_analysis_date ON backtest_results(analysis_date)")
+                    cursor.execute("CREATE INDEX IF NOT EXISTS ix_backtest_results_strategy_id ON backtest_results(strategy_id)")
+                    cursor.execute("CREATE INDEX IF NOT EXISTS ix_backtest_results_analysis_history_id ON backtest_results(analysis_history_id)")
+                    cursor.execute("COMMIT")
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    migrations_done.append("analysis_history_id nullable")
+
+                if migrations_done:
+                    conn.commit()
+                    logger.info("[Migration] backtest_results: %s", ", ".join(migrations_done))
+        except Exception as e:
+            logger.warning("[Migration] Failed to migrate backtest_results (may already exist): %s", e)
 
     def _install_sqlite_pragma_handler(self) -> None:
         """为 SQLite 连接安装竞争保护参数。"""
@@ -2035,16 +2156,17 @@ class DatabaseManager:
         stock_code: Optional[str] = None,
     ) -> None:
         """Append one LLM call record to llm_usage."""
-        row = LLMUsage(
-            call_type=call_type,
-            model=model or "unknown",
-            stock_code=stock_code,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-        )
-        with self.session_scope() as session:
+        def _insert(session):
+            row = LLMUsage(
+                call_type=call_type,
+                model=model or "unknown",
+                stock_code=stock_code,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            )
             session.add(row)
+        self._run_write_transaction("llm_usage", _insert)
 
     def get_llm_usage_summary(
         self,

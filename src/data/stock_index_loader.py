@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""加载股票索引 JSON 文件并提供代码到名称的查询功能，支持缓存和线程安全。"""
 from __future__ import annotations
 
 import json

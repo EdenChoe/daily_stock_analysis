@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""测试 yfinance 数据源的 Stooq 回退机制，包括网络错误处理和降级逻辑。"""
 import unittest
 from unittest.mock import patch, MagicMock, PropertyMock
 

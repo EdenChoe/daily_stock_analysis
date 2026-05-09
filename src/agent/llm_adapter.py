@@ -68,7 +68,7 @@ class LLMResponse:
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
-_AUTO_THINKING_MODELS: List[str] = ["deepseek-reasoner", "deepseek-r1", "qwq"]
+_AUTO_THINKING_MODELS: List[str] = ["deepseek-reasoner", "deepseek-r1", "qwq", "deepseek-v4-flash", "deepseek-v4-pro"]
 
 # Models that need explicit opt-in via extra_body; payload decoupled from model name.
 _OPT_IN_THINKING_MODELS: Dict[str, dict] = {
@@ -267,6 +267,7 @@ class LLMToolAdapter:
         tools: List[dict],
         provider: Optional[str] = None,
         timeout: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         """Send messages + tool declarations to LLM, return normalized response.
 
@@ -275,11 +276,14 @@ class LLMToolAdapter:
                       [{"role": "system"/"user"/"assistant"/"tool", "content": ...}, ...]
             tools: OpenAI-format tool declarations; litellm converts to each provider's format.
             provider: Ignored (kept for backward compatibility).
+            max_tokens: Max output tokens. Defaults to 8192 for deepseek models with thinking.
 
         Returns:
             LLMResponse with either content (final answer) or tool_calls.
         """
-        return self.call_completion(messages, tools=tools, provider=provider, timeout=timeout)
+        return self.call_completion(
+            messages, tools=tools, provider=provider, timeout=timeout, max_tokens=max_tokens,
+        )
 
     def call_text(
         self,
@@ -387,7 +391,57 @@ class LLMToolAdapter:
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
     ) -> LLMResponse:
-        """Call a specific litellm model with OpenAI-format messages and tools."""
+        """Call a specific litellm model with OpenAI-format messages and tools.
+
+        Retries up to RETRY_ATTEMPTS times on transient errors (rate-limit,
+        connection, timeout) with exponential backoff (2s→4s→8s) before
+        propagating the exception so the caller can fall back to next model.
+        """
+        RETRY_ATTEMPTS = 3
+        RETRYABLE = (_resolve_litellm_exception("RateLimitError"),
+                     _resolve_litellm_exception("APIConnectionError"),
+                     _resolve_litellm_exception("APITimeoutError"))
+        last_exception: Optional[Exception] = None
+        started_at = time.time()
+
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
+            try:
+                return self._do_completion_call(
+                    messages, tools, model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+            except Exception as e:
+                last_exception = e
+                if not any(isinstance(e, exc_type) for exc_type in RETRYABLE if exc_type is not None):
+                    raise
+                if attempt >= RETRY_ATTEMPTS:
+                    raise
+                backoff = min(2 ** attempt, 8.0)
+                if timeout is not None and timeout > 0 and started_at is not None:
+                    remaining = max(0.0, float(timeout) - (time.time() - started_at))
+                    backoff = min(backoff, max(0.5, remaining))
+                logger.warning(
+                    "LLM %s transient error (attempt %d/%d), retrying in %.1fs: %s",
+                    model, attempt, RETRY_ATTEMPTS, backoff, e,
+                )
+                time.sleep(backoff)
+
+        # Should not reach here, but just in case
+        raise last_exception  # type: ignore[misc]
+
+    def _do_completion_call(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[dict],
+        model: str,
+        *,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> LLMResponse:
+        """Actual litellm / Router completion call (no retry)."""
         openai_messages = self._convert_messages(messages)
 
         # Use short model name (without provider prefix) for thinking model lookup
@@ -420,15 +474,10 @@ class LLMToolAdapter:
         _router_model_names = set(get_configured_llm_models(self._config.llm_model_list))
         agent_primary_model = get_effective_agent_primary_model(self._config)
         if use_channel_router and self._router and model in _router_model_names:
-            # Channel / YAML path: Router manages all models in its model_list
             response = self._router.completion(**call_kwargs)
         elif self._router and model == agent_primary_model and not use_channel_router:
-            # Legacy path: Router for primary model multi-key
             response = self._router.completion(**call_kwargs)
         else:
-            # Legacy/direct-env path: direct call (also handles direct-env
-            # providers like groq/ or bedrock/ that are not in the Router
-            # model_list even when channel mode is active)
             keys = get_api_keys_for_model(model, self._config)
             if keys:
                 call_kwargs["api_key"] = keys[0]

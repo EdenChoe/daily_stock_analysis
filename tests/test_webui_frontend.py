@@ -1,3 +1,4 @@
+"""测试 WebUI 前端模块的静态文件构建检查与部署前置条件验证。"""
 import logging
 
 import src.webui_frontend as webui_frontend

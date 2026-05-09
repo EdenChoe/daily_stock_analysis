@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""测试股票索引加载器的缓存管理、JSON 文件加载和名称查询功能。"""
 import json
 import tempfile
 import unittest

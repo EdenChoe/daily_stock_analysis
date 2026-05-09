@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
+- [修复] SQLite 写入锁竞争修复：`record_llm_usage()` 和 `upsert_summary()` 改为通过 `_run_write_transaction()` 写入，统一走 SQLite `BEGIN IMMEDIATE` + retry，消除这两条路径绕过重试机制导致的 5-15 次/轮 database lock 错误
+- [修复] DecisionAgent `str.get()` 崩溃修复：`core_conclusion` 字段 LLM 有时返回 str 而非 dict，新增 `isinstance(core_raw, dict)` 守卫，防止 `str.get()` AttributeError 导致整个 Agent 报告解析失败
+- [修复] ETF 资金流向/龙虎榜 guard 下沉：`get_capital_flow_context()` 和 `get_dragon_tiger_context()` 函数入口新增 `_is_etf_code()` 守卫，防止 ETF 代码被当作个股传入底层 API（此前仅在 `get_fundamental_context()` 层面做了 shortcut，这两个函数作为公开接口也可被独立调用）
+- [改进] `AGENT_ORCHESTRATOR_TIMEOUT_S` 默认值 600→900 秒，降低多 ETF + 多 Agent 场景下因估值耗时触发的管道超时概率
+- [改进] ETF 估值 daily_basic 新增 BoundedSemaphore 并发控制：正常运行时默认跟随 MAX_WORKERS（6），--full-recalculate/--rebuild-cache 时降为 2，避免多 ETF 同时争抢 Tushare API 导致估值耗时指数增长（实测 159883 从 70min 降至 ~15min）
 - [文档] 完善多个目录 README（apps/dsa-web、apps/dsa-desktop、docs、.claude/skills、api/middlewares），补充四部分结构要求到 AGENTS.md
 - [文档] AGENTS.md 仓库速览新增 debug/、patch/、templates/、static/、strategies/ 目录说明，明确 debug/ 为临时脚本非生产流程
 - [chore] debug_valuation.py 从根目录移入 debug/，修正 sys.path 指向项目根目录；debug/README.md 明确定位为 Agent 手搓临时验证脚本
@@ -28,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [新功能] --rebuild-cache 参数：放开所有超时限制（3600s），跳过缓存全量重取历史数据，用于首次初始化或缓存修复
 - [chore] 新建 debug/ 目录，统一管理临时调试脚本（bench_valuation.py 等），含 README
 - [改进] Tushare 速率限制默认值 80 → 500（最高配额），匹配高积分等级用户的 API 频次权限
+- [修复] Risk Override 降级逻辑增加 severity 守卫：downgrade_one 需至少一个 medium+ flag，downgrade_two 需至少一个 high flag；override 后同步更新 AgentOpinion.confidence
+- [修复] IntelAgent prompt 增加 stock_code 锁定指令，避免搜索结果中相似 ETF 代码混淆
+- [修复] ETF 估值数据缺失时在 LLM prompt 中注入提醒，告知决策 Agent 无法使用 PE/PB/PS 历史分位
+- [修复] index_daily 返回空时新增 warning 日志，提示将使用 ETF 自身成交量（可靠性较低）
+- [修复] balancesheet_vip 查询未来日期（如 20261231）的 bug：用 min(date_max, today) 计算 end_year
+- [修复] base.py 中未定义变量 all_periods → all_bs_periods
+- [修复] 卖出/减仓打分 band 从 0-39 收窄为 20-39，新增强烈卖出 0-19 子 band，消除 LLM 打分全部收敛到 36 的问题
+- [改进] 归档 6 个从未被路由调用的技能（chan_theory、wave_theory、emotion_cycle、dragon_head、bottom_volume、one_yang_three_yin），节省约 3500 tokens 系统提示占用
 - [改进] income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口：一次调用获取全 A 股某一报告期数据（~6000 行），按日期循环替代逐只查询，节省 ~93% API 调用量
 - [改进] ETF 估值计算向量化优化：_calc_pe/pb/ps_aggregate 中 .iterrows() 循环替换为 df['ts_code'].map() 向量化操作，+ 权重日期对齐（1394 日→20 月），+ 删除冗余 debug print，计算阶段 186s→4.5s
 - [修复] PE 改为 TTM 季度去累计法（中国会计准则累计利润→单季度→TTM），替代原年度法，PE 分位值与 Wind 对齐
@@ -40,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] Agent 编排器 specialist 模式下 Intel/Risk/Skills 并行执行（ThreadPoolExecutor），Technical 先行驱动技能路由，Decision 最后汇总，~8-15% 耗时节省
 - [修复] 港股 hk_fina_indicator 单位错误：total_market_cap 和 operate_income 实际为元（非万元），修复 3 处 ×10000 的过度转换，含港股 ETF 的 PE/PB/PS 估值恢复正常
 - [新功能] Tushare 数据源全面优先：实时行情/量比/资金流向/龙虎榜/板块成分全部可由 Tushare 提供，新增 get_belong_board() / get_capital_flow() / get_dragon_tiger_flag() 方法，绕开东财反爬限制
+- [改进] ETF 估值计算从权重日期驱动（~5次迭代）改为 daily_basic 日期驱动（~1200次），分位数统计样本量 n=5 → ~1200；新增 IndexValuationRecordCache 持久化缓存，后续运行仅计算新增日期，其余从缓存加载，增量更新几乎零耗时
+- [新功能] 新增 --full-recalculate 参数：增量获取数据（复用 daily_basic/income/balancesheet 缓存）+ 全量计算所有估值日期 + 放开超时限制
 - [改进] Tushare 错误处理增强：@retry 装饰器加入 RateLimitError 支持限流自动重试；新增 _release_rate_limit_slot() 修复 API 失败消耗配额计数器
 - [改进] LLM 错误处理增强：llm_adapter.py / analyzer.py 对同模型实现 3 次重试（RateLimitError / APIConnectionError / APITimeoutError），指数退避 2s→4s→8s，避免瞬时错误导致整体失败
 - [改进] deepseek-v4-flash/v4-pro 加入 _AUTO_THINKING_MODELS，识别为默认开启 thinking 的模型，避免重复发送 extra_body 导致 400
@@ -47,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] Agent 模式报告缺少 ETF 估值表：`_agent_result_to_analysis_result` 新增 `fundamental_context` 参数，构建 `market_snapshot` 供 `_append_etf_valuation` 读取
 - [修复] Agent 模式报告出现全空"当日行情"表格：移除 `_append_market_snapshot` 方法及全部调用点，Agent 模式下无 OHLCV 实时数据
 - [改进] LLM prompt 打印日志注释：不再将 prompt 长度/预览/完整内容输出到 INFO/DEBUG 级别
+- [修复] volume_ratio_5d 异常值守卫：`_analyze_volume()` 中 ratio 超出 (0.01, 100.0) 时回退为 1.0，防止混合来源成交量单位（手 vs 股）使比率偏差 3-5 个数量级，级联为虚假缩量洗盘买入信号
+- [修复] Agent 模式 `risk_warning` 未传播：`_agent_result_to_analysis_result()` 补充 `result.risk_warning = str(dash.get("risk_warning", "") or "")`，风控覆盖警告不再在 Agent 模式报告中丢失
+- [改进] 风控接管报告说明：`notification.py` 中当 `decision_type='sell'` 且 `risk_warning` 含"风控"时，追加原因解释和保守评估提示，帮助用户理解为何最终建议被下调
 
 ## [3.14.1] - 2026-04-26
 

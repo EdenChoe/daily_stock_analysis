@@ -418,29 +418,34 @@ class TestBuiltinToolDefinitions(unittest.TestCase):
 
     def test_import_backtest_tools(self):
         from src.agent.tools.backtest_tools import ALL_BACKTEST_TOOLS
+        from src.agent.tools.strategy_backtest_tool import ALL_STRATEGY_BACKTEST_TOOLS
 
         self.assertGreater(len(ALL_BACKTEST_TOOLS), 0, "ALL_BACKTEST_TOOLS must not be empty")
         names = {td.name for td in ALL_BACKTEST_TOOLS}
         self.assertIn("get_skill_backtest_summary", names)
-        self.assertIn("get_strategy_backtest_summary", names)
         self.assertIn("get_stock_backtest_summary", names)
         for td in ALL_BACKTEST_TOOLS:
             self.assertIsInstance(td, ToolDefinition)
             self.assertEqual(td.category, "data")
 
+        # Per-stock strategy summary tool lives in a separate module
+        strategy_names = {td.name for td in ALL_STRATEGY_BACKTEST_TOOLS}
+        self.assertIn("get_strategy_backtest_summary", strategy_names)
+
     def test_skill_backtest_tool_reports_specific_skill_as_unsupported_until_persisted(self):
         from src.agent.tools.backtest_tools import _handle_get_skill_backtest_summary
 
-        svc = MagicMock()
-        svc.get_skill_summary.return_value = None
+        with patch("src.services.strategy_backtest_service.StrategyBacktestService") as mock_svc:
+            mock_instance = MagicMock()
+            mock_instance.get_all_summaries_for_skill.return_value = []
+            mock_svc.return_value = mock_instance
 
-        with patch("src.agent.tools.backtest_tools._get_backtest_service", return_value=svc):
             payload = _handle_get_skill_backtest_summary(skill_id="bull_trend", eval_window_days=20)
 
-        svc.get_skill_summary.assert_called_once_with("bull_trend", eval_window_days=20)
+        mock_instance.get_all_summaries_for_skill.assert_called_once_with("bull_trend", eval_window_days=20)
         self.assertEqual(payload["skill_id"], "bull_trend")
         self.assertFalse(payload["supported"])
-        self.assertIn("not available", payload["info"])
+        self.assertIn("no strategy-level backtest data", payload["info"].lower())
 
     def test_skill_backtest_tool_requires_skill_id(self):
         from src.agent.tools.backtest_tools import (
@@ -463,57 +468,45 @@ class TestBuiltinToolDefinitions(unittest.TestCase):
     def test_skill_backtest_tool_success_payload_keeps_normalized_metrics_and_pct_aliases(self):
         from src.agent.tools.backtest_tools import _handle_get_skill_backtest_summary
 
-        svc = MagicMock()
-        svc.get_skill_summary.return_value = {
-            "scope": "skill",
-            "eval_window_days": 20,
-            "total_evaluations": 7,
-            "completed_count": 6,
-            "win_rate": 0.64,
-            "direction_accuracy": 0.71,
-            "avg_return": 0.083,
-            "win_rate_pct": 64.0,
-            "direction_accuracy_pct": 71.0,
-            "avg_stock_return_pct": 6.8,
-            "avg_simulated_return_pct": 8.3,
-            "computed_at": "2026-03-20T07:00:00+00:00",
-        }
+        with patch("src.services.strategy_backtest_service.StrategyBacktestService") as mock_svc:
+            mock_instance = MagicMock()
+            mock_instance.get_all_summaries_for_skill.return_value = [
+                {
+                    "code": "600519",
+                    "win_rate_pct": 64.0,
+                    "avg_return_pct": 8.3,
+                    "total_evaluations": 7,
+                    "completed_count": 6,
+                },
+            ]
+            mock_svc.return_value = mock_instance
 
-        with patch("src.agent.tools.backtest_tools._get_backtest_service", return_value=svc):
             payload = _handle_get_skill_backtest_summary(skill_id="bull_trend", eval_window_days=20)
 
-        self.assertEqual(
-            payload,
-            {
-                "scope": "skill",
-                "skill_id": "bull_trend",
-                "supported": True,
-                "eval_window_days": 20,
-                "total_evaluations": 7,
-                "completed_count": 6,
-                "win_rate": 0.64,
-                "direction_accuracy": 0.71,
-                "avg_return": 0.083,
-                "win_rate_pct": 64.0,
-                "direction_accuracy_pct": 71.0,
-                "avg_stock_return_pct": 6.8,
-                "avg_simulated_return_pct": 8.3,
-                "computed_at": "2026-03-20T07:00:00+00:00",
-            },
-        )
+        self.assertEqual(payload["skill_id"], "bull_trend")
+        self.assertTrue(payload["supported"])
+        self.assertEqual(payload["stock_count"], 1)
+        self.assertEqual(payload["total_evaluations"], 7)
+        self.assertAlmostEqual(payload["win_rate_pct"], 64.0, places=1)
 
     def test_backtest_tool_errors_do_not_expose_raw_exception_text(self):
         from src.agent.tools.backtest_tools import _handle_get_skill_backtest_summary, _handle_get_stock_backtest_summary
 
-        svc = MagicMock()
-        svc.get_skill_summary.side_effect = RuntimeError("db path: /tmp/secret.db")
-        svc.get_summary.side_effect = RuntimeError("db path: /tmp/secret.db")
+        # _handle_get_stock_backtest_summary uses _get_backtest_service
+        stock_svc = MagicMock()
+        stock_svc.get_summary.side_effect = RuntimeError("db path: /tmp/secret.db")
 
-        with patch("src.agent.tools.backtest_tools._get_backtest_service", return_value=svc):
-            skill_payload = _handle_get_skill_backtest_summary(skill_id="bull_trend")
-            stock_payload = _handle_get_stock_backtest_summary(stock_code="600519")
+        # _handle_get_skill_backtest_summary imports StrategyBacktestService inside the function
+        with patch("src.agent.tools.backtest_tools._get_backtest_service", return_value=stock_svc):
+            with patch("src.services.strategy_backtest_service.StrategyBacktestService") as mock_strategy_svc:
+                mock_instance = MagicMock()
+                mock_instance.get_all_summaries_for_skill.side_effect = RuntimeError("db path: /tmp/secret.db")
+                mock_strategy_svc.return_value = mock_instance
 
-        self.assertEqual(skill_payload, {"error": "Failed to retrieve backtest summary."})
+                skill_payload = _handle_get_skill_backtest_summary(skill_id="bull_trend")
+                stock_payload = _handle_get_stock_backtest_summary(stock_code="600519")
+
+        self.assertEqual(skill_payload, {"error": "Failed to retrieve strategy-level backtest summary."})
         self.assertEqual(stock_payload, {"error": "Failed to retrieve backtest data."})
 
     def test_all_tools_have_valid_schemas(self):

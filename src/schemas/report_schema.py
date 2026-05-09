@@ -152,6 +152,7 @@ class AnalysisReportSchema(BaseModel):
     volume_analysis: Optional[str] = None
     pattern_analysis: Optional[str] = None
     fundamental_analysis: Optional[str] = None
+    valuation_analysis: Optional[str] = None
     sector_position: Optional[str] = None
     company_highlights: Optional[str] = None
     news_summary: Optional[str] = None

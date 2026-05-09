@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""检查项目中 AI 相关资产文件（AGENTS.md、CLAUDE.md、指令文件等）是否完整存在的诊断脚本。"""
 
 from __future__ import annotations
 

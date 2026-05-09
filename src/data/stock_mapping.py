@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
+"""股票代码与名称映射，被 analyzer、data_provider 和 name_to_code_resolver 共用。"""
+
 from __future__ import annotations
-
-"""
-===================================
-股票代码与名称映射
-===================================
-
-Shared stock code -> name mapping, used by analyzer, data_provider, and name_to_code_resolver.
-"""
 
 # Stock code -> name mapping (common stocks)
 STOCK_NAME_MAP = {

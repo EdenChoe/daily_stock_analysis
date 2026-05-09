@@ -449,7 +449,11 @@ def run_agent_loop(
                 messages=messages,
             )
 
-        logger.info("Agent step %d/%d", step + 1, max_steps)
+        logger.info(
+            "[AGENT-STEP] step=%d/%d elapsed=%.1fs tools_done=%d tokens=%d",
+            step + 1, max_steps, time.time() - start_time,
+            len(tool_calls_log), total_tokens,
+        )
 
         # --- progress: thinking ---
         if progress_callback:
@@ -466,6 +470,7 @@ def run_agent_loop(
             messages,
             tool_decls,
             timeout=remaining_timeout,
+            max_tokens=8192,
         )
         provider_used = response.provider
         total_tokens += (response.usage or {}).get("total_tokens", 0)
@@ -523,6 +528,14 @@ def run_agent_loop(
                     remaining_timeout,
                     tool_call_timeout_seconds if tool_call_timeout_seconds and tool_call_timeout_seconds > 0 else remaining_timeout,
                 )
+
+            # DEBUG: log which tools are being called this step
+            tool_names = [tc.name for tc in response.tool_calls]
+            logger.info("[AGENT-TOOLS] step=%d tools_called: %s", step + 1, tool_names)
+            for tc in response.tool_calls:
+                if "backtest" in tc.name.lower() or "skill" in tc.name.lower():
+                    logger.info("[AGENT-BACKTEST-CALL] step=%d | %s(%s)", step + 1, tc.name, tc.arguments)
+
             tool_results = _execute_tools(
                 response.tool_calls,
                 tool_registry,

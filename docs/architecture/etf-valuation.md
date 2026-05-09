@@ -2,7 +2,9 @@
 
 ## 概述
 
-对 ETF 对应的底层指数进行整体估值，计算 PE（市盈率）、PB（市净率）、PS（市销率）三个指标及其在多个历史窗口中的百分位。
+对 ETF 对应的底层指数进行整体估值，计算 PE-TTM（滚动市盈率）、PB（市净率）、PS（市销率）三个指标及其在多历史窗口中的百分位。
+
+PE 采用 **TTM（Trailing 12 Months）** 方法：从中国会计准则累计利润表中反推单季度净利润（去累计），再对最近 4 个单季度求和。PB/PS 继续使用年度（1231）报告数据。
 
 核心代码：`src/services/etf_valuation_service.py`
 
@@ -27,9 +29,11 @@ PS = Σ(成分股总市值_元) / Σ(成分股营业收入_元)
 ```
 index_weight (指数权重)
     ↓
-daily_basic (市值、PE/PB/PS TTM 值)    income (利润表：净利润、营收)
+daily_basic (市值、PE/PB/PS TTM 值)    income (利润表：净利润、营收，按季度索引)
     ↓                                    ↓
-normalize_valuation_data()              _build_np_lookup()
+normalize_valuation_data()              _build_ttm_np_lookup() [PE: TTM 去累计]
+    ↓                                    _build_bv_lookup()      [PB: 年度 1231]
+    ↓                                    _build_rev_lookup()     [PS: 年度 1231]
     ↓                                    ↓
     merge on (ts_code, period_date)
     ↓
@@ -50,17 +54,32 @@ _compute_percentiles() → EtfValuationResult
 | income | n_income | 元 | 不变 |
 | balancesheet | total_hldr_eqy_exc_min_int | 元 | 不变 |
 | income | total_revenue | 元 | 不变 |
-| hk_fina_indicator | total_market_cap | 万元 | × 10000 → 元 |
+| hk_fina_indicator | total_market_cap | 元 | ÷ 10000 → 万元（与 A 股统一） |
+| hk_fina_indicator | operate_income | 元 | 不变（直接用于营收 lookup） |
 
-### 2. 年报过滤（CRITICAL）
+### 2. 财报期间匹配
 
-净利润、净资产、营收查找表只取**年报**数据（`end_date` 以 `1231` 结尾）：
+**PE 使用 TTM（Trailing 12 Months）季度去累计法**：
+
+中国会计准则利润表为累计值（Q1=1-3月, Q2=1-6月, Q3=1-9月, Q4=1-12月）。TTM 计算步骤：
+
+1. 同一财年内去累计：`单季度 NP = 累计(当期) − 累计(前期)`（Q1 已是单季度，不减去上年 Q4）
+2. TTM = 最近 4 个单季度净利润之和
+
+```python
+# 去累计（同财年内）
+if cur[:4] == prev[:4]:
+    sq[cur] = pivot[cur] - pivot[prev]
+# TTM = 最近 4 列之和
+ttm = sq[cols[-4:]].sum(axis=1)
+```
+
+**PB/PS 继续使用年度（1231）数据**：
+净资产是时点值（资产负债表），营收波动较小，年度数据即可满足精度要求。
 
 ```python
 annual = df[df['end_date'].str.endswith('1231', na=False)]
 ```
-
-**原因**：PE 的 E（Earnings）必须是全年 12 个月的利润。如果用 Q1/Q2/Q3 的累计数据，分母会被严重低估，导致 PE 虚高。
 
 ### 3. Per-Stock 去重（曾出过 BUG）
 
@@ -91,7 +110,6 @@ for code in annual['ts_code'].unique():
 
 | 窗口 | 含义 |
 |------|------|
-| 1Y | 最近 1 年 |
 | 3Y | 最近 3 年 |
 | 5Y | 最近 5 年 |
 | ALL | 全部历史 |
@@ -158,6 +176,12 @@ for code in annual['ts_code'].unique():
 
 降级优先级：完整计算 > daily_basic 估值 > 返回 None。
 
+### 全量计算（--full-recalculate）
+
+`python main.py --full-recalculate`：数据获取使用增量缓存（仅拉取缺失的 daily_basic/income/balancesheet），但估值计算阶段对所有历史日期全量计算并持久化到记录缓存。超时放开至 3600s。适用于：
+- 积累更多历史分位数据点（n=5 → ~1200）
+- 每日运行后增量追加新交易日数据
+
 ### 全量重建（--rebuild-cache）
 
 `python main.py --rebuild-cache`：跳过所有缓存检查，放开超时限制（3600s），从 Tushare API 全量重取所有历史数据并覆盖写入缓存。适用于：
@@ -165,8 +189,26 @@ for code in annual['ts_code'].unique():
 - 缓存数据损坏修复
 - 季度财报发布后强制刷新
 
+### daily_basic 并发控制
+
+`batch_get_stock_daily_basic()` 是 ETF 估值流程中最重的 API 调用——每只 ETF 按年分段请求全市场 daily_basic 数据（~19 次 API 调用），每次返回 5000+ 只 A 股的 PE/PB/PS 估值。当 pipeline 以 6 并发同时运行多只 ETF 时，6 个批量请求同时争抢 Tushare API 连接，服务端排队导致单次请求耗时从 ~5s 膨胀到 ~30s+，估值耗时呈指数增长。
+
+**机制**：`TushareFetcher` 内部维护一个 `threading.BoundedSemaphore`，在 `batch_get_stock_daily_basic()` 入口获取、出口释放。
+
+**配置** (`tushare_daily_basic_max_concurrency`)：
+- 默认跟随 `MAX_WORKERS`（通常 6）——正常日无阻塞
+- `--full-recalculate` / `--rebuild-cache` 时自动降为 2——最多 2 只 ETF 同时执行 daily_basic 批量获取
+
+**效果**：159883（医疗器械ETF）估值从 70min 降至 ~15min，因为只有 1-2 个对手同时竞争 API 而非 5-6 个。
+
 ## Changelog
 
+- 2026-05-09 — 新增 daily_basic 并发控制：BoundedSemaphore 限流 batch_get_stock_daily_basic()，全量重建时降为 2，解决多 ETF 并发争抢 Tushare API 导致估值耗时指数增长
+- 2026-05-08 — 新增 IndexValuationRecordCache 持久化记录缓存，计算从权重日期驱动改为 daily_basic 驱动（n=5 → ~1200）；新增 --full-recalculate 参数
+- 2026-05-07 — PE 改为 TTM 季度去累计法（中国会计准则累计利润 → 单季度 → TTM），PB/PS 保持年度法
+- 2026-05-07 — PE/PB/PS 分位点修复 look-ahead bias：权重日期匹配对应财报期间，三项指标分位点不再趋同
+- 2026-05-07 — 移除 1Y 分位窗口，仅保留 3Y/5Y/ALL
+- 2026-05-07 — income 获取从年度改为季度（0331/0630/0930/1231），支撑 TTM PE 计算
 - 2026-05-07 — income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口，API 调用量降低 ~93%
 - 2026-05-07 — income/balancesheet 增量缓存 + 预算检查点增强 + --rebuild-cache 参数
 - 2026-05-04 — 修复 per-stock 去重 bug，PE 计算从 139→181（37 只股票被错误丢弃）

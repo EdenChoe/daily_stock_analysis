@@ -214,3 +214,48 @@ class IndexValuationCache:
         }
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, default=str)
+
+
+class IndexValuationRecordCache:
+    """Persistent per-period valuation record cache per index.
+
+    Caches the individual valuation records (PE/PB/PS/ROE per date) produced
+    by EtfValuationService. Historical records are immutable, so once a date
+    is computed it never needs to be re-calculated. Only NEW dates (after the
+    latest cached date) are computed on subsequent runs.
+
+    File: data/etf_valuation_cache/index_records/{index_code}.json
+    TTL: persistent (never expires — historical data does not change).
+    """
+
+    def __init__(self, cache_dir: Optional[Path] = None) -> None:
+        self.cache_dir = (Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR) / "index_records"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _cache_path(self, index_code: str) -> Path:
+        safe = index_code.replace('.', '_')
+        return self.cache_dir / f"{safe}.json"
+
+    def load_records(self, index_code: str) -> List[Dict[str, Any]]:
+        """Load cached valuation records for an index. Returns empty list if none."""
+        path = self._cache_path(index_code)
+        if not path.exists():
+            return []
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return data.get("records", [])
+        except (json.JSONDecodeError, IOError):
+            return []
+
+    def save_records(self, index_code: str, records: List[Dict[str, Any]]) -> None:
+        """Persist all valuation records (cached + newly computed)."""
+        path = self._cache_path(index_code)
+        data = {
+            "index_code": index_code,
+            "cache_date": datetime.now().strftime("%Y%m%d"),
+            "record_count": len(records),
+            "records": records,
+        }
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, default=str)

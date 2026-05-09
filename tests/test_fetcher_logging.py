@@ -1,3 +1,4 @@
+"""测试数据抓取器（BaseFetcher、EfinanceFetcher）的日志记录和错误处理功能。"""
 import logging
 import os
 import sys

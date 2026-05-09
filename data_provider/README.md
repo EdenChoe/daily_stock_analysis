@@ -36,6 +36,8 @@ DataFetcherManager
 
 ## Changelog
 
+- 2026-05-09 — base.py: get_capital_flow_context() 和 get_dragon_tiger_context() 入口新增 _is_etf_code() 守卫，防止 ETF 代码被作为个股传入底层 API（此前仅在 get_fundamental_context() 层面做了 shortcut，这两个公开接口也可被独立调用）
+- 2026-05-09 — tushare_fetcher.py 新增 BoundedSemaphore 控制 batch_get_stock_daily_basic() 并发上限，跟随 MAX_WORKERS 默认值，--full-recalculate/--rebuild-cache 时降为 2，缓解多 ETF 并发争抢 Tushare API
 - 2026-05-08 — base.py 新增 Tushare 优先数据流：_try_tushare_capital_flow / _try_tushare_dragon_tiger，资金流向/龙虎榜优先走 Tushare，失败回退 akshare
 - 2026-05-08 — tushare_fetcher.py 新增 get_belong_board() / get_capital_flow() / get_dragon_tiger_flag()，板块成分/资金流向/龙虎榜全部可由 Tushare 提供
 - 2026-05-08 — tushare_fetcher.py 新增 _release_rate_limit_slot()，API 失败后退还配额计数器
@@ -43,6 +45,7 @@ DataFetcherManager
 - 2026-05-07 — tushare_fetcher.py: income/balancesheet 改用 income_vip/balancesheet_vip 全市场批量接口，节省 ~93% API 调用
 - 2026-05-07 — tushare_fetcher.py: 速率限制默认值 80 → 500（最高配额）
 - 2026-05-07 — base.py get_etf_valuation(): income/balancesheet 增量缓存 + 中间预算检查点 + force_rebuild_cache 跳过缓存逻辑
+- 2026-05-08 — base.py get_etf_valuation(): 支持 --full-recalculate 增量获取数据 + 全量计算；index_daily 返回空时新增 warning；balancesheet_vip 未来日期修复
 - 2026-05-06 — tushare_fetcher.py 新增 get_index_daily_data()，支持获取标的指数日线数据用于 ETF 成交量增强
 - 2026-05-04 — base.py 修改：ETF 估值数据获取增强
 - 2026-04-30 — 新增 fundamental_adapter.py，统一基本面数据接口

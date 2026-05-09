@@ -1,3 +1,4 @@
+"""测试 efinance 数据源获取主要指数（上证、深证等）行情数据的功能。"""
 import os
 import sys
 import types

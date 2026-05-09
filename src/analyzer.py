@@ -21,7 +21,7 @@ import litellm
 from json_repair import repair_json
 from litellm import Router
 
-from src.agent.llm_adapter import get_thinking_extra_body
+from src.agent.llm_adapter import get_thinking_extra_body, _resolve_litellm_exception
 from src.agent.skills.defaults import CORE_TRADING_SKILL_POLICY_ZH
 from src.config import (
     Config,
@@ -645,11 +645,16 @@ class GeminiAnalyzer:
 - ⚠️ 均线缠绕趋势不明
 - ⚠️ 有风险事件
 
-### 卖出/减仓（0-39分）：
+### 卖出/减仓（20-39分）：
 - ❌ 空头排列
 - ❌ 跌破MA20
 - ❌ 放量下跌
-- ❌ 重大利空
+- ❌ 风险明显偏高
+
+### 强烈卖出（0-19分）：
+- ❌ 重大利空叠加技术破位
+- ❌ 基本面严重恶化
+- ❌ 必须立即退出
 
 ## 决策仪表盘核心原则
 
@@ -793,10 +798,15 @@ class GeminiAnalyzer:
 - ⚠️ 风险与机会大致均衡
 - ⚠️ 更适合等待触发条件或回避不确定性
 
-### 卖出/减仓（0-39分）：
+### 卖出/减仓（20-39分）：
 - ❌ 主要结论转弱，风险明显高于收益
 - ❌ 触发了止损/失效条件或重大利空
 - ❌ 现有仓位更需要保护而不是进攻
+
+### 强烈卖出（0-19分）：
+- ❌ 重大利空叠加技术破位，下行空间巨大
+- ❌ 基本面严重恶化或系统性风险
+- ❌ 必须立即退出
 
 ## 决策仪表盘核心原则
 
@@ -1160,80 +1170,101 @@ class GeminiAnalyzer:
         last_error = None
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
+
+        LLM_RETRY_ATTEMPTS = 3
+        LLM_RETRYABLE = (_resolve_litellm_exception("RateLimitError"),
+                         _resolve_litellm_exception("APIConnectionError"),
+                         _resolve_litellm_exception("APITimeoutError"))
+
         for model in models_to_try:
-            try:
-                model_short = model.split("/")[-1] if "/" in model else model
-                extra = get_thinking_extra_body(model_short)
-                call_kwargs: Dict[str, Any] = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": effective_system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": normalize_litellm_temperature(
+            model_started_at = time.time()
+            for attempt in range(1, LLM_RETRY_ATTEMPTS + 1):
+                try:
+                    model_short = model.split("/")[-1] if "/" in model else model
+                    extra = get_thinking_extra_body(model_short)
+                    call_kwargs: Dict[str, Any] = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": effective_system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": normalize_litellm_temperature(
+                            model,
+                            requested_temperature,
+                            model_list=config.llm_model_list,
+                            request_overrides={"extra_body": extra} if extra else None,
+                        ),
+                        "max_tokens": max_tokens,
+                    }
+                    if extra:
+                        call_kwargs["extra_body"] = extra
+
+                    if stream:
+                        try:
+                            stream_response = self._dispatch_litellm_completion(
+                                model,
+                                {**call_kwargs, "stream": True},
+                                config=config,
+                                use_channel_router=use_channel_router,
+                                router_model_names=router_model_names,
+                            )
+                            response_text, usage = self._consume_litellm_stream(
+                                stream_response,
+                                model=model,
+                                progress_callback=stream_progress_callback,
+                            )
+                            return response_text, model, usage
+                        except _LiteLLMStreamError as exc:
+                            if exc.partial_received:
+                                logger.warning(
+                                    "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
+                                    model,
+                                    exc,
+                                )
+                            else:
+                                logger.warning(
+                                    "[LiteLLM] %s stream unavailable before first chunk, falling back to non-stream: %s",
+                                    model,
+                                    exc,
+                                )
+                            last_error = exc
+                        except Exception as exc:
+                            logger.warning(
+                                "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
+                                model,
+                                exc,
+                            )
+
+                    response = self._dispatch_litellm_completion(
                         model,
-                        requested_temperature,
-                        model_list=config.llm_model_list,
-                        request_overrides={"extra_body": extra} if extra else None,
-                    ),
-                    "max_tokens": max_tokens,
-                }
-                if extra:
-                    call_kwargs["extra_body"] = extra
+                        call_kwargs,
+                        config=config,
+                        use_channel_router=use_channel_router,
+                        router_model_names=router_model_names,
+                    )
 
-                if stream:
-                    try:
-                        stream_response = self._dispatch_litellm_completion(
-                            model,
-                            {**call_kwargs, "stream": True},
-                            config=config,
-                            use_channel_router=use_channel_router,
-                            router_model_names=router_model_names,
-                        )
-                        response_text, usage = self._consume_litellm_stream(
-                            stream_response,
-                            model=model,
-                            progress_callback=stream_progress_callback,
-                        )
-                        return response_text, model, usage
-                    except _LiteLLMStreamError as exc:
-                        if exc.partial_received:
-                            logger.warning(
-                                "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
-                                model,
-                                exc,
-                            )
-                        else:
-                            logger.warning(
-                                "[LiteLLM] %s stream unavailable before first chunk, falling back to non-stream: %s",
-                                model,
-                                exc,
-                            )
-                        last_error = exc
-                    except Exception as exc:
+                    if response and response.choices and response.choices[0].message.content:
+                        usage = self._normalize_usage(getattr(response, "usage", None))
+                        return (response.choices[0].message.content, model, usage)
+                    raise ValueError("LLM returned empty response")
+
+                except Exception as e:
+                    if attempt < LLM_RETRY_ATTEMPTS and any(
+                        rt is not None and isinstance(e, rt) for rt in LLM_RETRYABLE
+                    ):
+                        backoff = min(2 ** attempt, 8.0)
+                        remaining_budget = 0.0  # analyzer has no per-model timeout budget
+                        if remaining_budget > 0:
+                            backoff = min(backoff, max(0.5, remaining_budget))
                         logger.warning(
-                            "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
-                            model,
-                            exc,
+                            "[LiteLLM] %s transient error (attempt %d/%d), retrying in %.1fs: %s",
+                            model, attempt, LLM_RETRY_ATTEMPTS, backoff, e,
                         )
-
-                response = self._dispatch_litellm_completion(
-                    model,
-                    call_kwargs,
-                    config=config,
-                    use_channel_router=use_channel_router,
-                    router_model_names=router_model_names,
-                )
-
-                if response and response.choices and response.choices[0].message.content:
-                    usage = self._normalize_usage(getattr(response, "usage", None))
-                    return (response.choices[0].message.content, model, usage)
-                raise ValueError("LLM returned empty response")
-
-            except Exception as e:
-                logger.warning(f"[LiteLLM] {model} failed: {e}")
-                last_error = e
-                continue
+                        time.sleep(backoff)
+                        continue
+                    logger.warning(f"[LiteLLM] {model} failed: {e}")
+                    last_error = e
+                    break  # move to next model
 
         raise Exception(f"All LLM models failed (tried {len(models_to_try)} model(s)). Last error: {last_error}")
 
@@ -1349,13 +1380,13 @@ class GeminiAnalyzer:
             model_name = config.litellm_model or "unknown"
             logger.info(f"========== AI 分析 {name}({code}) ==========")
             logger.info(f"[LLM配置] 模型: {model_name}")
-            logger.info(f"[LLM配置] Prompt 长度: {len(prompt)} 字符")
-            logger.info(f"[LLM配置] 是否包含新闻: {'是' if news_context else '否'}")
+            # logger.info(f"[LLM配置] Prompt 长度: {len(prompt)} 字符")
+            # logger.info(f"[LLM配置] 是否包含新闻: {'是' if news_context else '否'}")
 
             # 记录完整 prompt 到日志（INFO级别记录摘要，DEBUG记录完整）
-            prompt_preview = prompt[:500] + "..." if len(prompt) > 500 else prompt
-            logger.info(f"[LLM Prompt 预览]\n{prompt_preview}")
-            logger.debug(f"=== 完整 Prompt ({len(prompt)}字符) ===\n{prompt}\n=== End Prompt ===")
+            # prompt_preview = prompt[:500] + "..." if len(prompt) > 500 else prompt
+            # logger.info(f"[LLM Prompt 预览]\n{prompt_preview}")
+            # logger.debug(f"=== 完整 Prompt ({len(prompt)}字符) ===\n{prompt}\n=== End Prompt ===")
 
             # 设置生成配置
             generation_config = {
@@ -1588,53 +1619,75 @@ class GeminiAnalyzer:
         if context.get('etf_valuation'):
             etf_val = context['etf_valuation']
             inner = etf_val.get('valuation', etf_val)
-            cur = inner.get('current', {})
-            pct = inner.get('percentiles', {})
+            cur = inner.get('current', {}) or {}
+            pct = inner.get('percentiles', {}) or {}
             idx_name = inner.get('index_name', '')
             idx_code = inner.get('index_code', '')
-            logger.info(
-                f"[ETF估值-数据流] 已注入LLM提示词: {idx_name}({idx_code}) "
-                f"PE={cur.get('PE_TTM','?')} PB={cur.get('PB','?')} "
-                f"PS={cur.get('PS','?')} ROE={cur.get('ROE','?')} "
-                f"分位维度={list(pct.keys()) if pct else '无'}"
-            )
-        else:
-            logger.info(f"[ETF估值-数据流] _format_prompt: context中无etf_valuation字段")
+            primary = inner.get('primary_indicator', '')
+            idx_category = inner.get('index_category', '')
+            ind_reason = inner.get('indicator_reason', '')
 
-            prompt += f"""
-### 指数估值分析 — {idx_name}（{idx_code}）
+            indicator_order = [primary] if primary else []
+            for m in ['PE_TTM', 'PB', 'PS', 'ROE']:
+                if m != primary:
+                    indicator_order.append(m)
 
-| 指标 | 当前值 | 最适合的指数类型 | 关键用法 |
-|------|--------|-----------------|---------|
-| PE_TTM | {cur.get('PE_TTM', 'N/A')} | 沪深300、标普500、消费、医药 | 看历史分位，判断估值高低 |
-| PB | {cur.get('PB', 'N/A')} | 银行、上证50、红利、周期 | 判断资产安全边际，捕捉极端低估 |
-| PS | {cur.get('PS', 'N/A')} | 科创50、TMT、纳斯达克100 | 评估高增长但未盈利板块 |
-| ROE | {f"{cur.get('ROE', 'N/A'):.1f}%" if cur.get('ROE') else 'N/A'} | 所有宽基指数（尤其蓝筹） | 衡量指数赚钱能力，筛选优质指数 |
-"""
+            val_map = {
+                'PE_TTM': f"{cur['PE_TTM']:.1f}" if cur.get('PE_TTM') else 'N/A',
+                'PB': f"{cur['PB']:.2f}" if cur.get('PB') else 'N/A',
+                'PS': f"{cur['PS']:.1f}" if cur.get('PS') else 'N/A',
+                'ROE': f"{cur['ROE']:.1f}%" if cur.get('ROE') else 'N/A',
+            }
+
+            prompt += f"\n### 指数估值分析 — {idx_name}（{idx_code}）\n\n"
+            prompt += "| 指标 | 当前值 | 适配度 | 关键用法 |\n"
+            prompt += "|------|--------|--------|----------|\n"
+            ind_descriptions = {
+                'PE_TTM': '看历史分位，判断估值高低与周期位置',
+                'PB': '判断资产安全边际，捕捉极端低估机会',
+                'PS': '评估高增长未盈利板块的收入质量',
+                'ROE': '衡量指数赚钱能力与股东回报',
+            }
+            for metric in indicator_order:
+                v = val_map.get(metric, 'N/A')
+                desc = ind_descriptions.get(metric, '')
+                if metric == primary:
+                    prompt += f"| ★ **{metric}** | **{v}** | **主要指标** | {desc} |\n"
+                else:
+                    prompt += f"| {metric} | {v} | 辅助参考 | {desc} |\n"
 
             if pct:
-                prompt += """
-**历史分位点（整体法）**：
-| 指标 | 1年 | 3年 | 5年 | 全历史 |
-|------|-----|-----|-----|--------|
-"""
-                for metric in ['PE_TTM', 'PB', 'PS']:
+                prompt += "\n**历史分位点（整体法）**：\n"
+                prompt += "| 指标 | 3年 | 5年 | 全历史 |\n"
+                prompt += "|------|-----|-----|--------|\n"
+                for metric in indicator_order:
                     if metric in pct and pct[metric]:
                         vals = []
-                        for w in ['1Y', '3Y', '5Y', 'ALL']:
-                            info = pct[metric].get(w, {})
+                        for w in ['3Y', '5Y', 'ALL']:
+                            info = pct[metric].get(w, {}) or {}
                             if info.get('percentile') is not None:
                                 zone_label = info.get('zone', '')
                                 vals.append(f"{info['percentile']:.0f}%（{zone_label}）")
                             else:
                                 vals.append('--')
-                        prompt += f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |\n"
+                        label = f"★ **{metric}**" if metric == primary else f"  {metric}"
+                        prompt += f"| {label} | {vals[0]} | {vals[1]} | {vals[2]} |\n"
 
-                prompt += """
-> **估值区间**：<20%=低估、20-40%=偏低、40-60%=合理、60-80%=偏高、≥80%=高估
->
-> **分析要点**：PE看周期，PB看底部，PS看成长，ROE看质量。单一指标不可靠，需结合历史分位 + 指数行业特性 + 宏观环境综合判断。若主要适配指标处于低估/偏低区间，可适当乐观；若处于偏高/高估区间，需提示风险。
-"""
+                prompt += "\n> **估值区间**：<20%=低估、20-40%=偏低、40-60%=合理、60-80%=偏高、≥80%=高估\n"
+                if idx_category and ind_reason:
+                    prompt += f"> **{idx_category}** 以 **{primary}** 为主要估值指标：{ind_reason}\n"
+                    prompt += "> 分析时优先看主要指标的估值分位，辅助指标用于交叉验证。\n"
+                else:
+                    prompt += "> **分析要点**：PE看周期，PB看底部，PS看成长，ROE看质量。结合历史分位 + 指数行业特性 + 宏观环境综合判断。\n"
+
+            logger.info(
+                f"[ETF估值-数据流] 已注入LLM提示词: {idx_name}({idx_code}) "
+                f"PE={cur.get('PE_TTM','?')} PB={cur.get('PB','?')} "
+                f"PS={cur.get('PS','?')} ROE={cur.get('ROE','?')} "
+                f"primary={primary} 分位维度={list(pct.keys()) if pct else '无'}"
+            )
+        else:
+            logger.info(f"[ETF估值-数据流] _format_prompt: context中无etf_valuation字段")
 
         # 添加筹码分布数据
         if 'chip' in context:

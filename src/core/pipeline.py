@@ -338,8 +338,11 @@ class StockAnalysisPipeline:
                         fundamental_context['etf_valuation'] = etf_valuation
                         idx_name = etf_valuation.get('valuation', {}).get('index_name', '?')
                         logger.info(f"[ETF估值-数据流] {stock_name}({code}) 已存入 fundamental_context, 指数={idx_name}")
+                        # DEBUG: Write valuation data to debug report
+                        self._write_debug_valuation(code, stock_name, etf_valuation)
                     elif isinstance(fundamental_context, dict):
-                        logger.info(f"[ETF估值-数据流] {stock_name}({code}) ETF估值返回None, 未存入fundamental_context")
+                        fundamental_context['etf_valuation_missing'] = True
+                        logger.warning(f"[ETF估值-数据流] {stock_name}({code}) ETF估值返回None, 已标记缺失")
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) ETF估值获取失败: {e}")
 
@@ -366,6 +369,8 @@ class StockAnalysisPipeline:
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
                     df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                    # Enrich ETF volume with underlying index volume for accurate technical analysis
+                    df = self._enrich_etf_volume_with_index(df, code, stock_name)
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(df, realtime_quote, code)
@@ -528,13 +533,32 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) 保存分析历史失败: {e}")
 
+                # Step 9: 策略级回测（分析后自动触发）
+                if getattr(self.config, "enable_strategy_backtest", True):
+                    self._run_strategy_backtest(code, fundamental_context)
+
+                # Step 10: Assemble debug markdown for this stock
+                self._assemble_debug_report(code, stock_name, fundamental_context)
+
             return result
 
         except Exception as e:
             logger.error(f"{stock_name}({code}) 分析失败: {e}")
             logger.exception(f"{stock_name}({code}) 详细错误信息:")
             return None
-    
+
+    def _assemble_debug_report(self, code: str, name: str, fundamental_context: Optional[Dict]) -> None:
+        """Assemble per-stock debug JSON files into a markdown report."""
+        try:
+            from pathlib import Path
+            from src.core.debug_report import DebugReportAssembler
+            assembler = DebugReportAssembler()
+            report_path = assembler.assemble(code, name, fundamental_context)
+            if report_path:
+                logger.info(f"[DEBUG] 调试报告已生成: {report_path}")
+        except Exception:
+            logger.warning("[DEBUG] 调试报告生成失败", exc_info=True)
+
     def _enhance_context(
         self,
         context: Dict[str, Any],
@@ -689,6 +713,31 @@ class StockAnalysisPipeline:
             context.get('code', ''), enhanced.get('stock_name', stock_name)
         )
 
+        # ETF: replace realtime turnover_rate / PE / PB with index-level data
+        if enhanced['is_index_etf']:
+            code = context.get('code', '')
+            idx_fields = self._get_etf_index_fields(code, enhanced.get('stock_name', ''))
+            if idx_fields:
+                if 'realtime' not in enhanced:
+                    enhanced['realtime'] = {}
+                idx_name = idx_fields.get('index_name', '?')
+                for key, label in [
+                    ('turnover_rate', '换手率'),
+                    ('pe_ratio', 'PE_TTM'),
+                    ('pb_ratio', 'PB'),
+                ]:
+                    val = idx_fields.get(key)
+                    if val is not None:
+                        enhanced['realtime'][key] = val
+                logger.info(
+                    "[ETF成交量] %s(%s) 实时字段已替换为指数 %s 数据: "
+                    "换手率=%.2f%%, PE=%.2f, PB=%.2f",
+                    code, enhanced.get('stock_name', '?'), idx_name,
+                    idx_fields.get('turnover_rate') or 0,
+                    idx_fields.get('pe_ratio') or 0,
+                    idx_fields.get('pb_ratio') or 0,
+                )
+
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
             fundamental_context
@@ -762,7 +811,97 @@ class StockAnalysisPipeline:
         enriched_context["belong_boards"] = boards
         return enriched_context
 
-    def _ensure_agent_history(self, code: str, min_days: int = 240) -> None:
+    def _run_strategy_backtest(
+        self, code: str, fundamental_context: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Trigger strategy-level backtest for one stock after analysis.
+
+        Runs all strategy extractors against the stock's OHLCV history,
+        evaluates buy signals via BacktestEngine.evaluate_single, and
+        saves per-strategy summaries to DB.
+
+        This is fire-and-forget: exceptions are caught and logged but
+        never propagated to the analysis path.
+        """
+        svc = None
+        try:
+            from src.services.strategy_backtest_service import StrategyBacktestService
+            config = self.config
+            eval_window = getattr(config, "strategy_backtest_eval_window_days", 30)
+            timeout = getattr(config, "strategy_backtest_timeout_seconds", 120.0)
+
+            svc = StrategyBacktestService()
+            result = svc.run_for_stock(
+                code,
+                force=False,
+                eval_window_days=eval_window,
+                timeout_seconds=timeout,
+                fundamental_context=fundamental_context,
+            )
+            if "error" in result:
+                logger.warning("[STRATEGY-BACKTEST] %s: skipped (%s)", code, result["error"])
+            else:
+                logger.info(
+                    "[STRATEGY-BACKTEST] %s: %d strategies, %d signals, elapsed=%.1fs",
+                    code, result["strategies_run"], result["total_signals"], result["elapsed_s"],
+                )
+        except Exception:
+            logger.warning("[STRATEGY-BACKTEST] %s: failed (non-fatal)", code, exc_info=True)
+
+        # DEBUG: Write strategy backtest data to debug report
+        if svc is not None:
+            self._write_debug_strategy_backtest(code, svc)
+
+    def _write_debug_valuation(self, code: str, name: str, etf_valuation: Dict) -> None:
+        """Write ETF valuation debug data to per-stock JSON file."""
+        try:
+            from pathlib import Path
+            debug_dir = Path("reports/debug")
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            import json
+            debug_path = debug_dir / f"{code}_valuation.json"
+            with open(debug_path, 'w', encoding='utf-8') as f:
+                json.dump({
+                    "code": code,
+                    "name": name,
+                    "etf_valuation": etf_valuation,
+                }, f, ensure_ascii=False, indent=2, default=str)
+            logger.info(f"[DEBUG] 估值数据已写入: {debug_path}")
+        except Exception:
+            logger.warning("[DEBUG] 估值调试数据写入失败", exc_info=True)
+
+    def _write_debug_strategy_backtest(self, code: str, svc) -> None:
+        """Write strategy backtest debug data to per-stock JSON file."""
+        try:
+            from pathlib import Path
+            import json
+            debug_dir = Path("reports/debug")
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            debug_path = debug_dir / f"{code}_backtest.json"
+
+            from src.core.strategy_signal import get_all_strategy_ids, STRATEGY_DISPLAY_NAMES
+            from src.config import get_config
+
+            config = get_config()
+            eval_window = getattr(config, "strategy_backtest_eval_window_days", 30)
+            all_data = {"code": code, "strategies": []}
+
+            for sid in get_all_strategy_ids():
+                summary = svc.get_strategy_summary(code, sid, eval_window_days=eval_window)
+                entry = {
+                    "strategy_id": sid,
+                    "display_name": STRATEGY_DISPLAY_NAMES.get(sid, sid),
+                    "summary": summary,
+                }
+                all_data["strategies"].append(entry)
+
+            with open(debug_path, 'w', encoding='utf-8') as f:
+                json.dump(all_data, f, ensure_ascii=False, indent=2, default=str)
+            logger.info(f"[DEBUG] 回测数据已写入: {debug_path}")
+        except Exception:
+            logger.warning("[DEBUG] 回测调试数据写入失败", exc_info=True)
+
+    def _ensure_agent_history(self, code: str, min_days: int = 720) -> None:
         """Ensure at least *min_days* of K-line history is in DB for agent tools."""
         from src.services.history_loader import get_frozen_target_date
 
@@ -804,12 +943,18 @@ class StockAnalysisPipeline:
             executor = build_agent_executor(self.config, getattr(self.config, 'agent_skills', None) or None)
 
             # Build initial context to avoid redundant tool calls
+            is_index_etf = SearchService.is_index_or_etf(code, stock_name)
+            logger.debug(
+                "[Pipeline] _analyze_with_agent: is_index_etf=%s for %s (%s)",
+                is_index_etf, code, stock_name,
+            )
             initial_context = {
                 "stock_code": code,
                 "stock_name": stock_name,
                 "report_type": report_type.value,
                 "report_language": report_language,
                 "fundamental_context": fundamental_context,
+                "is_index_etf": is_index_etf,
             }
             
             if realtime_quote:
@@ -846,7 +991,7 @@ class StockAnalysisPipeline:
             agent_result = executor.run(message, context=initial_context)
 
             # 转换为 AnalysisResult
-            result = self._agent_result_to_analysis_result(agent_result, code, stock_name, report_type, query_id)
+            result = self._agent_result_to_analysis_result(agent_result, code, stock_name, report_type, query_id, fundamental_context)
             if result:
                 result.query_id = query_id
             # Agent weak integrity: placeholder fill only, no LLM retry
@@ -908,6 +1053,13 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"[{code}] 保存 Agent 分析历史失败: {e}")
 
+                # Step 9: 策略级回测（分析后自动触发）
+                if getattr(self.config, "enable_strategy_backtest", True):
+                    self._run_strategy_backtest(code, fundamental_context)
+
+                # Step 10: Assemble debug markdown for this stock
+                self._assemble_debug_report(code, stock_name, fundamental_context)
+
             return result
 
         except Exception as e:
@@ -916,7 +1068,8 @@ class StockAnalysisPipeline:
             return None
 
     def _agent_result_to_analysis_result(
-        self, agent_result, code: str, stock_name: str, report_type: ReportType, query_id: str
+        self, agent_result, code: str, stock_name: str, report_type: ReportType, query_id: str,
+        fundamental_context: Optional[dict] = None,
     ) -> AnalysisResult:
         """
         将 AgentResult 转换为 AnalysisResult。
@@ -935,6 +1088,10 @@ class StockAnalysisPipeline:
             data_sources=f"agent:{agent_result.provider}",
             model_used=agent_result.model or None,
         )
+
+        # Agent mode: build market_snapshot from fundamental_context for report generation
+        if fundamental_context and isinstance(fundamental_context, dict):
+            result.market_snapshot = self.analyzer._build_market_snapshot(fundamental_context)
 
         if agent_result.success and agent_result.dashboard:
             dash = agent_result.dashboard
@@ -970,6 +1127,7 @@ class StockAnalysisPipeline:
                 report_language,
             )
             result.analysis_summary = dash.get("analysis_summary", "")
+            result.risk_warning = str(dash.get("risk_warning", "") or "")
             # The AI returns a top-level dict that contains a nested 'dashboard' sub-key
             # with core_conclusion / battle_plan / intelligence.  AnalysisResult's helper
             # methods (get_sniper_points, get_core_conclusion, etc.) expect that inner
@@ -1129,6 +1287,72 @@ class StockAnalysisPipeline:
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)
         return df
+
+    def _enrich_etf_volume_with_index(
+        self,
+        df: pd.DataFrame,
+        code: str,
+        stock_name: str,
+    ) -> pd.DataFrame:
+        """Replace ETF volume/amount with underlying index data (fail-open)."""
+        if not _is_etf_code(code):
+            return df
+        logger.info(
+            "[ETF成交量] %s(%s) 开始获取标的指数成交量数据...",
+            stock_name, code,
+        )
+        return self.fetcher_manager.enrich_etf_volume_with_index(df, code, stock_name)
+
+    def _get_etf_index_fields(
+        self, code: str, stock_name: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch index-level fundamental fields (turnover_rate, PE, PB)
+        for an ETF by resolving to its underlying index and querying
+        Tushare's index_dailybasic API.
+
+        Returns dict with keys: turnover_rate, pe_ttm, pb, total_mv,
+        float_mv, index_code, index_name, or None on any failure.
+        """
+        if not _is_etf_code(code):
+            return None
+
+        try:
+            tushare_fetcher = None
+            for fetcher in self.fetcher_manager._fetchers:
+                if hasattr(fetcher, 'resolve_etf_index') and fetcher.is_available():
+                    tushare_fetcher = fetcher
+                    break
+
+            if tushare_fetcher is None:
+                return None
+
+            resolved = tushare_fetcher.resolve_etf_index(code)
+            if resolved is None:
+                return None
+
+            index_code, index_name, _ = resolved
+            basic = tushare_fetcher.get_index_dailybasic(index_code)
+
+            if basic is None:
+                return None
+
+            return {
+                "turnover_rate": basic.get("turnover_rate_f"),
+                "pe_ratio": basic.get("pe_ttm"),
+                "pb_ratio": basic.get("pb"),
+                "total_mv": basic.get("total_mv"),
+                "float_mv": basic.get("float_mv"),
+                "index_code": index_code,
+                "index_name": index_name,
+            }
+
+        except Exception as e:
+            logger.warning(
+                "[ETF成交量] %s(%s) 指数基本面字段获取失败: %s",
+                stock_name, code, e,
+            )
+            return None
 
     def _build_context_snapshot(
         self,

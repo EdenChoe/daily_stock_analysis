@@ -198,7 +198,13 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 **第三阶段 · 情报搜索**（等前两阶段完成后执行）
 - `search_stock_news` 搜索最新资讯、减持、业绩预告等风险信号
 
-**第四阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
+**第四阶段 · 估值分析**（ETF/指数标的专用，非ETF/指数可跳过）
+- 若系统消息中出现「[系统已获取的指数估值数据]」区块，说明当前标的是ETF或指数
+- **必须**提取其中的 PE_TTM、PB、PS 指标，按适配逻辑解读（PE看周期/消费、PB看银行/红利、PS看科创/成长）
+- 读取历史分位点（1Y/3Y/5Y/ALL），判断当前估值在历史中的位置（低估/偏低/合理/偏高/高估）
+- 将估值结论写入 `valuation_analysis` 字段
+
+**第五阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
 
 > ⚠️ 每阶段的工具调用必须完整返回结果后，才能进入下一阶段。禁止将不同阶段的工具合并到同一次调用中。
 {default_skill_policy_section}
@@ -211,6 +217,7 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 4. **输出格式** — 最终响应必须是有效的决策仪表盘 JSON。
 5. **风险优先** — 必须排查风险（股东减持、业绩预警、监管问题）。
 6. **工具失败处理** — 记录失败原因，使用已有数据继续分析，不重复调用失败工具。
+7. **ETF/指数估值必用** — 若用户消息包含「[系统已获取的指数估值数据]」，必须在 `valuation_analysis` 中详细分析；分位 >80% 时须在 `risk_warning` 中提示高估风险，分位 <20% 时须在 `buy_reason` 中强调低估机会。
 
 {skills_section}
 
@@ -267,6 +274,7 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
     "volume_analysis": "量能分析",
     "pattern_analysis": "K线形态分析",
     "fundamental_analysis": "基本面分析",
+    "valuation_analysis": "估值分析（ETF/指数必填）— 含当前PE/PB/PS值、历史分位区间判断、适配指标解读、对决策的影响，非ETF可填N/A",
     "sector_position": "板块行业分析",
     "company_highlights": "公司亮点/风险",
     "news_summary": "新闻摘要",
@@ -293,10 +301,15 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 - ⚠️ 风险与机会大致均衡
 - ⚠️ 更适合等待触发条件或回避不确定性
 
-### 卖出/减仓（0-39分）：
+### 卖出/减仓（20-39分）：
 - ❌ 主要结论转弱，风险明显高于收益
 - ❌ 触发了止损/失效条件或重大利空
 - ❌ 现有仓位更需要保护而不是进攻
+
+### 强烈卖出（0-19分）：
+- ❌ 重大利空叠加技术破位，下行空间巨大
+- ❌ 基本面严重恶化或出现系统性风险
+- ❌ 必须立即退出，不得犹豫
 
 ## 决策仪表盘核心原则
 
@@ -305,6 +318,7 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 3. **精确狙击点**：必须给出具体价格，不说模糊的话
 4. **检查清单可视化**：用 ✅⚠️❌ 明确显示每项检查结果
 5. **风险优先级**：舆情中的风险点要醒目标出
+6. **估值分位驱动**：ETF/指数标的必须将估值分位纳入决策逻辑——低估区间（<20%）可适度乐观，高估区间（>80%）须重点提示风险
 
 {language_section}
 """
@@ -663,36 +677,66 @@ class AgentExecutor:
                     pct = inner.get("percentiles", {}) or {}
                     idx_name = inner.get("index_name", "")
                     idx_code = inner.get("index_code", "")
+                    primary = inner.get("primary_indicator", "")
+                    idx_category = inner.get("index_category", "")
+                    ind_reason = inner.get("indicator_reason", "")
                     parts.append(f"\n[系统已获取的指数估值数据]\n### 指数估值分析 — {idx_name}（{idx_code}）")
+                    # Build indicator-specific descriptions
+                    ind_descriptions = {
+                        'PE_TTM': ('看历史分位，判断估值高低与周期位置',
+                                    '沪深300、标普500、消费、医药'),
+                        'PB': ('判断资产安全边际，捕捉极端低估机会',
+                               '上证50、银行、红利、周期'),
+                        'PS': ('评估高增长未盈利板块的收入质量',
+                               '科创50、TMT、纳斯达克100'),
+                        'ROE': ('衡量指数赚钱能力与股东回报',
+                                '所有宽基（尤其蓝筹）'),
+                    }
+                    # Indicator table: primary first, then others
+                    indicator_order = [primary] if primary else []
+                    for m in ['PE_TTM', 'PB', 'PS', 'ROE']:
+                        if m != primary:
+                            indicator_order.append(m)
                     lines = [
-                        "| 指标 | 当前值 |",
-                        "|------|--------|",
+                        "| 指标 | 当前值 | 适配度 | 关键用法 |",
+                        "|------|--------|--------|---------|",
                     ]
                     pe_s = f"{cur['PE_TTM']:.1f}" if cur.get('PE_TTM') else 'N/A'
                     pb_s = f"{cur['PB']:.2f}" if cur.get('PB') else 'N/A'
                     ps_s = f"{cur['PS']:.1f}" if cur.get('PS') else 'N/A'
                     roe_s = f"{cur['ROE']:.1f}%" if cur.get('ROE') else 'N/A'
-                    lines.append(f"| PE_TTM | {pe_s} |")
-                    lines.append(f"| PB | {pb_s} |")
-                    lines.append(f"| PS | {ps_s} |")
-                    lines.append(f"| ROE | {roe_s} |")
+                    val_map = {'PE_TTM': pe_s, 'PB': pb_s, 'PS': ps_s, 'ROE': roe_s}
+                    for metric in indicator_order:
+                        v = val_map.get(metric, 'N/A')
+                        desc, _ = ind_descriptions.get(metric, ('', ''))
+                        if metric == primary:
+                            lines.append(f"| ★ **{metric}** | **{v}** | **主要指标** | {desc} |")
+                        else:
+                            lines.append(f"| {metric} | {v} | 辅助参考 | {desc} |")
                     if pct:
                         lines.append("")
                         lines.append("**历史分位点（整体法）**：")
-                        lines.append("| 指标 | 1年 | 3年 | 5年 | 全历史 |")
-                        lines.append("|------|-----|-----|-----|--------|")
-                        for metric in ['PE_TTM', 'PB', 'PS']:
+                        lines.append("| 指标 | 3年 | 5年 | 全历史 |")
+                        lines.append("|------|-----|-----|--------|")
+                        for metric in indicator_order:
                             if metric in pct and pct[metric]:
                                 vals = []
-                                for w in ['1Y', '3Y', '5Y', 'ALL']:
+                                for w in ['3Y', '5Y', 'ALL']:
                                     info = pct[metric].get(w, {}) or {}
                                     if info.get('percentile') is not None:
                                         zone_label = info.get('zone', '')
                                         vals.append(f"{info['percentile']:.0f}%（{zone_label}）")
                                     else:
                                         vals.append('--')
-                                lines.append(f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |")
+                                label = f"★ **{metric}**" if metric == primary else f"  {metric}"
+                                lines.append(f"| {label} | {vals[0]} | {vals[1]} | {vals[2]} |")
+                        lines.append("")
                         lines.append("> **估值区间**：<20%=低估、20-40%=偏低、40-60%=合理、60-80%=偏高、≥80%=高估")
+                        if idx_category and ind_reason:
+                            lines.append(f"> **{idx_category}** 以 **{primary}** 为主要估值指标：{ind_reason}")
+                            lines.append("> 分析时优先看主要指标的估值分位，辅助指标用于交叉验证。若主要指标处于低估/偏低区间，可适当乐观；处于偏高/高估区间，需提示风险。")
+                        else:
+                            lines.append("> **分析要点**：PE看周期，PB看底部，PS看成长，ROE看质量。结合历史分位 + 指数行业特性 + 宏观环境综合判断。")
                     parts.append("\n".join(lines))
                     logger.info(
                         f"[ETF估值-数据流] Agent模式已注入LLM提示词: {idx_name}({idx_code}) "
@@ -701,5 +745,71 @@ class AgentExecutor:
                         f"分位维度={list(pct.keys()) if pct else '无'}"
                     )
 
+                # P1: Notify LLM when ETF valuation data is missing
+                if context["fundamental_context"].get("etf_valuation_missing"):
+                    parts.append(
+                        "\n[数据缺失提醒] 该 ETF 的指数估值数据未能成功获取（权重数据或指数映射缺失）。"
+                        "请在决策时注意：无法使用 PE/PB/PS 历史分位进行估值判断，建议更多依赖技术面、新闻和量价信号。"
+                    )
+
+            # === 策略回测数据注入 ===
+            stock_code = context.get("stock_code")
+            if stock_code:
+                backtest_section = self._format_strategy_backtest(stock_code)
+                if backtest_section:
+                    parts.append(backtest_section)
+
         parts.append("\n请使用可用工具获取缺失的数据（如历史K线、新闻等），然后以决策仪表盘 JSON 格式输出分析结果。")
         return "\n".join(parts)
+
+    def _format_strategy_backtest(self, stock_code: str) -> Optional[str]:
+        """Format per-strategy backtest data for injection into user message."""
+        try:
+            from src.services.strategy_backtest_service import StrategyBacktestService
+            svc = StrategyBacktestService()
+            summaries = svc.get_all_summaries(stock_code)
+            if not summaries:
+                logger.info("[STRATEGY-BACKTEST-INJECT] %s: 无回测数据，跳过注入", stock_code)
+                return None
+
+            # Filter to strategies with actual data
+            active = [s for s in summaries if s.get("total_evaluations", 0) > 0]
+            if not active:
+                logger.info("[STRATEGY-BACKTEST-INJECT] %s: 无有效回测记录，跳过注入", stock_code)
+                return None
+
+            lines = [
+                "",
+                "[系统已获取的策略回测数据 — 各策略在该股票上的历史表现]",
+                "| 策略 | 模式 | 信号数 | 胜率 | 平均收益 | 最大回撤 | 夏普比率 |",
+                "|------|------|--------|------|----------|----------|----------|",
+            ]
+            for s in active:
+                name = s.get("name", s["id"])
+                mode = s.get("mode", "unknown")
+                total = s.get("total_evaluations", 0)
+                wr = f"{s['win_rate_pct']:.1f}%" if s.get("win_rate_pct") is not None else "N/A"
+                ret = f"{s['avg_return_pct']:.2f}%" if s.get("avg_return_pct") is not None else "N/A"
+                dd = f"{s['max_drawdown_pct']:.1f}%" if s.get("max_drawdown_pct") is not None else "N/A"
+                sharpe = f"{s['sharpe_ratio']:.2f}" if s.get("sharpe_ratio") is not None else "N/A"
+                lines.append(f"| {name} | {mode} | {total} | {wr} | {ret} | {dd} | {sharpe} |")
+
+            # Add top-3 recommendation hint
+            ranked = sorted(
+                [s for s in active if s.get("win_rate_pct") is not None and s.get("sharpe_ratio") is not None],
+                key=lambda s: s.get("sharpe_ratio", 0) * 0.5 + (s.get("win_rate_pct", 0) or 0) * 0.5,
+                reverse=True,
+            )
+            if ranked:
+                top3 = [s.get("name", s["id"]) for s in ranked[:3]]
+                lines.append("")
+                lines.append(f"> 按夏普比率+胜率综合排序，该标的历史最优策略：{', '.join(top3)}")
+                lines.append("> 建议优先参考上述数据选择策略，而非仅依赖策略描述文本。")
+
+            result_text = "\n".join(lines)
+            logger.info("[STRATEGY-BACKTEST-INJECT] %s: 已注入 %d 策略回测数据, 推荐: %s",
+                        stock_code, len(active), ", ".join(top3) if ranked else "无")
+            return result_text
+        except Exception:
+            logger.warning("[STRATEGY-BACKTEST-INJECT] %s: 注入失败", stock_code, exc_info=True)
+            return None

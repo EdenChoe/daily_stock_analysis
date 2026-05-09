@@ -1,5 +1,6 @@
 # feishu_doc.py
 # -*- coding: utf-8 -*-
+"""飞书云文档管理器，基于飞书官方 SDK (lark-oapi) 创建和管理多维表格与文档。"""
 import logging
 import json
 import lark_oapi as lark

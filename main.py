@@ -357,7 +357,14 @@ def parse_arguments() -> argparse.Namespace:
         help='强制回测（即使已有回测结果也重新计算）'
     )
 
-    # === Cache rebuild ===
+    # === Full recalculate ===
+    parser.add_argument(
+        '--full-recalculate',
+        action='store_true',
+        help='使用增量数据缓存（仅获取缺失数据），全量计算所有估值日期，放开超时限制'
+    )
+
+    # === Force rebuild (clear all caches) ===
     parser.add_argument(
         '--rebuild-cache',
         action='store_true',
@@ -448,6 +455,16 @@ def run_full_analysis(
         if getattr(args, 'single_notify', False):
             config.single_stock_notify = True
 
+        # --full-recalculate: 增量获取数据 + 全量计算 + 放开超时
+        if getattr(args, 'full_recalculate', False):
+            config.full_recalculate = True
+            config.etf_valuation_timeout_seconds = 3600.0
+            config.fundamental_stage_timeout_seconds = 3600.0
+            config.fundamental_fetch_timeout_seconds = 60.0
+            config.strategy_backtest_timeout_seconds = 3600.0
+            config.tushare_daily_basic_max_concurrency = 2
+            logger.info("--full-recalculate: 增量获取数据 + 全量计算，已放开超时限制，daily_basic 并发降至 2")
+
         # --rebuild-cache: 放开所有超时, 跳过缓存, 全量重取历史数据
         if getattr(args, 'rebuild_cache', False):
             config.force_rebuild_cache = True
@@ -455,7 +472,8 @@ def run_full_analysis(
             config.fundamental_stage_timeout_seconds = 3600.0
             config.fundamental_fetch_timeout_seconds = 60.0
             config.strategy_backtest_timeout_seconds = 3600.0
-            logger.info("--rebuild-cache: 已放开所有超时限制, 将跳过缓存全量重取")
+            config.tushare_daily_basic_max_concurrency = 2
+            logger.info("--rebuild-cache: 已放开所有超时限制, 将跳过缓存全量重取，daily_basic 并发降至 2")
 
         # Issue #190: 个股与大盘复盘合并推送
         merge_notification = (

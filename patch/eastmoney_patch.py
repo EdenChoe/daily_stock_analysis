@@ -1,3 +1,4 @@
+"""东方财富数据接口的补丁模块，处理请求头伪装、Cookie 管理和反爬虫签名逻辑。"""
 import hashlib
 import random
 import secrets

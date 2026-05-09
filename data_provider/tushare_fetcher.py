@@ -1,17 +1,26 @@
 # -*- coding: utf-8 -*-
 """
 ===================================
-TushareFetcher - 备用数据源 1 (Priority 2)
+TushareFetcher — 主数据源 (Priority -1)
 ===================================
 
 数据来源：Tushare Pro API（挖地兔）
-特点：需要 Token、有请求配额限制
-优点：数据质量高、接口稳定
+特点：需要 Token、有请求配额限制（500次/分）
+优点：数据质量高、接口稳定、无反爬风险
 
 流控策略：
-1. 实现"每分钟调用计数器"
+1. 实现"每分钟调用计数器"，线程安全
 2. 超过配额（500次/分）时，强制休眠到下一分钟
-3. 使用 tenacity 实现指数退避重试
+3. 使用 tenacity 实现指数退避重试（ConnectionError / TimeoutError / RateLimitError）
+4. API 失败后退还配额计数器（_release_rate_limit_slot），避免浪费预算
+5. BoundedSemaphore 控制 batch_get_stock_daily_basic() 并发上限，避免多 ETF 同时争抢 API（全量重建时降为 2）
+
+覆盖能力：
+- OHLCV / ETF估值 / 指数权重 / 成分股
+- 板块成分（ths_member / dc_member）
+- 资金流向（moneyflow / moneyflow_ind_ths）
+- 龙虎榜（top_list）
+- 量比 / 换手率 / PE / PB（daily_basic / quotation）
 """
 
 import json as _json
@@ -142,6 +151,11 @@ class TushareFetcher(BaseFetcher):
         self._call_count = 0  # 当前分钟内的调用次数
         self._minute_start: Optional[float] = None  # 当前计数周期开始时间
         self._rate_limit_lock = threading.Lock()  # 线程安全锁 (for batch parallel fetches)
+        _cfg = get_config()
+        # Limit concurrent daily_basic batch fetches to avoid saturating Tushare API
+        self._daily_basic_sem = threading.BoundedSemaphore(
+            getattr(_cfg, 'tushare_daily_basic_max_concurrency', 6)
+        )
         self._api: Optional[object] = None  # Tushare API 实例
         self.date_list: Optional[List[str]] = None  # 交易日列表缓存（倒序，最新日期在前）
         self._date_list_end: Optional[str] = None  # 缓存对应的截止日期，用于跨日刷新
@@ -200,7 +214,7 @@ class TushareFetcher(BaseFetcher):
 
         if config.tushare_token and self._api is not None:
             # Token 配置且 API 初始化成功，提升为最高优先级
-            logger.info("✅ 检测到 TUSHARE_TOKEN 且 API 初始化成功，Tushare 数据源优先级提升为最高 (Priority -1)")
+            logger.info("TUSHARE_TOKEN 已配置且 API 初始化成功，Tushare 数据源优先级提升为最高 (Priority -1)")
             return -1
 
         # Token 未配置或 API 初始化失败，保持默认优先级
@@ -258,14 +272,30 @@ class TushareFetcher(BaseFetcher):
             self._call_count += 1
             logger.debug(f"Tushare 当前分钟调用次数: {self._call_count}/{self.rate_limit_per_minute}")
 
+    def _release_rate_limit_slot(self) -> None:
+        """Refund one rate-limit slot after a failed API call.
+
+        Called by downstream methods when an API request fails after
+        _check_rate_limit() has already consumed a quota slot.  This prevents
+        transient errors from permanently eroding the 500/min budget.
+        """
+        with self._rate_limit_lock:
+            if self._call_count > 0:
+                self._call_count -= 1
+
     def _call_api_with_rate_limit(self, method_name: str, **kwargs) -> pd.DataFrame:
         """统一通过速率限制包装 Tushare API 调用。"""
         if self._api is None:
             raise DataFetchError("Tushare API 未初始化，请检查 Token 配置")
 
         self._check_rate_limit()
-        method = getattr(self._api, method_name)
-        return method(**kwargs)
+        try:
+            method = getattr(self._api, method_name)
+            return method(**kwargs)
+        except Exception:
+            # Refund the quota slot so transient failures don't eat into budget
+            self._release_rate_limit_slot()
+            raise
 
     def _get_china_now(self) -> datetime:
         """返回上海时区当前时间，方便测试覆盖跨日刷新逻辑。"""
@@ -431,7 +461,7 @@ class TushareFetcher(BaseFetcher):
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=30),
-        retry=retry_if_exception_type((ConnectionError, TimeoutError)),
+        retry=retry_if_exception_type((ConnectionError, TimeoutError, RateLimitError)),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -712,7 +742,7 @@ class TushareFetcher(BaseFetcher):
                     name=str(row.get('name', '')),
                     source=RealtimeSource.TUSHARE,
                     price=safe_float(row.get('price')),
-                    change_pct=safe_float(row.get('pct_chg')),  # Pro 接口通常直接返回涨跌幅
+                    change_pct=safe_float(row.get('pct_chg')),
                     change_amount=safe_float(row.get('change')),
                     volume=safe_int(row.get('vol')),
                     amount=safe_float(row.get('amount')),
@@ -720,7 +750,8 @@ class TushareFetcher(BaseFetcher):
                     low=safe_float(row.get('low')),
                     open_price=safe_float(row.get('open')),
                     pre_close=safe_float(row.get('pre_close')),
-                    turnover_rate=safe_float(row.get('turnover_ratio')), # Pro 接口可能有换手率
+                    turnover_rate=safe_float(row.get('turnover_ratio')),
+                    volume_ratio=safe_float(row.get('volume_ratio')),
                     pe_ratio=safe_float(row.get('pe')),
                     pb_ratio=safe_float(row.get('pb')),
                     total_mv=safe_float(row.get('total_mv')),
@@ -1577,7 +1608,7 @@ class TushareFetcher(BaseFetcher):
                 ts_code=ts_code,
                 start_date=start_date,
                 end_date=end_date,
-                fields='ts_code,trade_date,pe_ttm,pb,ps_ttm,total_mv,close',
+                fields='ts_code,trade_date,pe_ttm,pb,ps_ttm,total_mv,close,volume_ratio,turnover_rate',
             )
             return df
         except Exception as e:
@@ -1625,7 +1656,74 @@ class TushareFetcher(BaseFetcher):
         end_date: str,
         max_workers: int = 8,
     ) -> pd.DataFrame:
-        """Thread-parallel daily_basic fetch with rate limiting."""
+        """Batch daily_basic fetch by date range (no ts_code) — one call per year.
+
+        Tushare daily_basic returns ALL stocks per date when ts_code is omitted,
+        up to 6000 rows per request. Splitting by year keeps each call well under
+        the limit (~5300 A-shares × 1 year ≈ 1200 trading days would be ~5 calls).
+
+        Falls back to per-stock thread-parallel if batch mode fails.
+        """
+        if self._api is None or not ts_codes:
+            return pd.DataFrame()
+
+        slots_before = self._daily_basic_sem._value
+        if slots_before == 0:
+            logger.debug("[ETF估值] daily_basic 信号量已满 (0/%d)，等待中...",
+                         self._daily_basic_sem._initial_value)
+        with self._daily_basic_sem:
+            slots = self._daily_basic_sem._value
+            logger.debug("[ETF估值] daily_basic 信号量获取成功 (剩余 %d/%d)，进入批量获取",
+                         slots, self._daily_basic_sem._initial_value)
+            # Try batch-by-year approach first
+            try:
+                all_dfs: List[pd.DataFrame] = []
+                ts_codes_set = set(ts_codes)
+
+                # Split date range into year segments to stay under 6000-row limit
+                start_y = int(start_date[:4])
+                end_y = int(end_date[:4])
+                for y in range(start_y, end_y + 1):
+                    y_start = f'{y}0101' if y > start_y else start_date
+                    y_end = f'{y}1231' if y < end_y else end_date
+                    try:
+                        self._check_rate_limit()
+                        df = self._api.daily_basic(start_date=y_start, end_date=y_end,
+                                                   fields='ts_code,trade_date,pe_ttm,pb,ps_ttm,total_mv,'
+                                                          'circ_mv,turnover_rate,volume_ratio,close')
+                        if df is not None and len(df) > 0:
+                            # Filter to only the stocks we need
+                            df = df[df['ts_code'].isin(ts_codes_set)]
+                            if len(df) > 0:
+                                all_dfs.append(df)
+                    except Exception:
+                        # If a year segment fails, fall through to per-stock fallback
+                        all_dfs = []
+                        break
+
+                if all_dfs:
+                    result = pd.concat(all_dfs, ignore_index=True)
+                    logger.debug(
+                        f"[ETF估值] daily_basic 批量获取: {len(result)}条, "
+                        f"{len(result['ts_code'].unique())}只股票, "
+                        f"API调用={end_y - start_y + 1}次"
+                    )
+                    return result
+            except Exception:
+                pass
+
+        # Fallback: per-stock thread-parallel (legacy)
+        logger.debug(f"[ETF估值] daily_basic 批量模式失败，回退到逐股获取")
+        return self._batch_daily_basic_per_stock(ts_codes, start_date, end_date, max_workers)
+
+    def _batch_daily_basic_per_stock(
+        self,
+        ts_codes: List[str],
+        start_date: str,
+        end_date: str,
+        max_workers: int = 8,
+    ) -> pd.DataFrame:
+        """Thread-parallel daily_basic fetch with rate limiting (legacy fallback)."""
         if self._api is None or not ts_codes:
             return pd.DataFrame()
 
@@ -1776,6 +1874,181 @@ class TushareFetcher(BaseFetcher):
                 logger.warning(f"[ETF估值] balancesheet_vip({period}) 失败: {e}")
 
         return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+
+    # ------------------------------------------------------------------
+    #  Tushare-native fundamental data (replace akshare/efinance fallbacks)
+    # ------------------------------------------------------------------
+
+    def get_belong_board(self, stock_code: str) -> Optional[pd.DataFrame]:
+        """
+        获取股票所属板块（同花顺概念/行业分类）。
+
+        API: ths_member — 同花顺概念板块成分
+        备选: dc_member — 东方财富概念成分
+        """
+        if self._api is None:
+            return None
+        try:
+            ts_code = self._convert_stock_code(stock_code)
+            self._check_rate_limit()
+            try:
+                df = self._api.ths_member(ts_code=ts_code)
+                if df is not None and not df.empty:
+                    result = pd.DataFrame()
+                    result['板块名称'] = df['ths_index_name'] if 'ths_index_name' in df.columns else df.get('ths_index_type', pd.Series(dtype=str))
+                    result['板块代码'] = df.get('ths_index_code', pd.Series(dtype=str))
+                    result['板块类型'] = df.get('ths_index_type', pd.Series(dtype=str))
+                    logger.debug(f"Tushare ths_member 成功: {stock_code} → {len(result)} 个板块")
+                    return result
+            except Exception:
+                self._release_rate_limit_slot()
+                raise
+        except Exception as e:
+            logger.debug(f"Tushare ths_member 失败, 尝试 dc_member: {e}")
+
+        try:
+            self._check_rate_limit()
+            try:
+                df = self._api.dc_member(ts_code=ts_code)
+                if df is not None and not df.empty:
+                    result = pd.DataFrame()
+                    result['板块名称'] = df.get('concept_name', df.get('concept', pd.Series(dtype=str)))
+                    result['板块代码'] = df.get('concept_code', pd.Series(dtype=str))
+                    result['板块类型'] = '东财概念'
+                    logger.debug(f"Tushare dc_member 成功: {stock_code} → {len(result)} 个板块")
+                    return result
+            except Exception:
+                self._release_rate_limit_slot()
+                raise
+        except Exception as e:
+            logger.debug(f"Tushare dc_member 失败: {e}")
+            return None
+
+        return None
+
+    def get_capital_flow(self, stock_code: str, top_n: int = 5) -> Dict[str, Any]:
+        """
+        获取个股资金流向 + 行业资金流向排名。
+
+        API: moneyflow (个股每日资金流向) + moneyflow_ind_ths (行业资金流向)
+        """
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "stock_flow": {},
+            "sector_rankings": {"top": [], "bottom": []},
+            "source_chain": [],
+            "errors": [],
+        }
+
+        if self._api is None:
+            return result
+
+        # --- 个股资金流向 ---
+        try:
+            ts_code = self._convert_stock_code(stock_code)
+            self._check_rate_limit()
+            end_date = datetime.now().strftime('%Y%m%d')
+            start_date = (datetime.now() - timedelta(days=20)).strftime('%Y%m%d')
+            df = self._api.moneyflow(ts_code=ts_code, start_date=start_date, end_date=end_date)
+
+            if df is not None and not df.empty:
+                df = df.sort_values('trade_date')
+                latest = df.iloc[-1]
+                net_mf_amount = float(latest.get('net_mf_amount', 0) or 0)
+                # 5日主力累计净流入
+                last_5 = df.tail(5)
+                inflow_5d = float(last_5['net_mf_amount'].astype(float).sum())
+                # 10日主力累计净流入
+                last_10 = df.tail(10)
+                inflow_10d = float(last_10['net_mf_amount'].astype(float).sum())
+
+                result["stock_flow"] = {
+                    "main_net_inflow": net_mf_amount,
+                    "inflow_5d": inflow_5d,
+                    "inflow_10d": inflow_10d,
+                }
+                result["source_chain"].append("capital_stock:tushare_moneyflow")
+        except Exception as e:
+            result["errors"].append(f"tushare moneyflow: {e}")
+
+        # --- 行业资金流向排名 ---
+        try:
+            self._check_rate_limit()
+            today_str = datetime.now().strftime('%Y%m%d')
+            sector_df = self._api.moneyflow_ind_ths(trade_date=today_str)
+            if sector_df is not None and not sector_df.empty:
+                flow_col = next(
+                    (c for c in sector_df.columns if 'net' in c.lower() or '净' in c),
+                    None,
+                )
+                name_col = next(
+                    (c for c in sector_df.columns if 'industry' in c.lower() or '行业' in c or 'name' in c.lower()),
+                    None,
+                )
+                if flow_col and name_col:
+                    work = sector_df[[name_col, flow_col]].copy()
+                    work[flow_col] = pd.to_numeric(work[flow_col], errors='coerce')
+                    work = work.dropna(subset=[flow_col])
+                    top = work.nlargest(top_n, flow_col)
+                    bot = work.nsmallest(top_n, flow_col)
+                    result["sector_rankings"] = {
+                        "top": [{"name": str(r[name_col]), "net_inflow": float(r[flow_col])} for _, r in top.iterrows()],
+                        "bottom": [{"name": str(r[name_col]), "net_inflow": float(r[flow_col])} for _, r in bot.iterrows()],
+                    }
+                    result["source_chain"].append("capital_sector:tushare_moneyflow_ind_ths")
+        except Exception as e:
+            result["errors"].append(f"tushare moneyflow_ind_ths: {e}")
+
+        has_content = bool(
+            result["stock_flow"]
+            or result["sector_rankings"]["top"]
+            or result["sector_rankings"]["bottom"]
+        )
+        result["status"] = "ok" if has_content else "not_supported"
+        return result
+
+    def get_dragon_tiger_flag(
+        self, stock_code: str, lookback_days: int = 20
+    ) -> Dict[str, Any]:
+        """
+        检查股票是否在近期龙虎榜中。
+
+        API: top_list — 龙虎榜每日交易明细
+        """
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "is_on_list": False,
+            "recent_count": 0,
+            "latest_date": None,
+            "source_chain": [],
+            "errors": [],
+        }
+
+        if self._api is None:
+            return result
+
+        try:
+            ts_code = self._convert_stock_code(stock_code)
+            self._check_rate_limit()
+            end_date = datetime.now().strftime('%Y%m%d')
+            start_date = (datetime.now() - timedelta(days=max(1, lookback_days))).strftime('%Y%m%d')
+            df = self._api.top_list(ts_code=ts_code, start_date=start_date, end_date=end_date)
+
+            if df is not None and not df.empty:
+                df = df.sort_values('trade_date')
+                result["recent_count"] = len(df)
+                result["is_on_list"] = len(df) > 0
+                result["latest_date"] = str(df.iloc[-1].get('trade_date', ''))
+                result["status"] = "ok"
+                result["source_chain"].append("dragon_tiger:tushare_top_list")
+            else:
+                result["status"] = "ok"
+                result["source_chain"].append("dragon_tiger:tushare_top_list")
+        except Exception as e:
+            result["errors"].append(f"tushare top_list: {e}")
+            result["status"] = "partial"
+
+        return result
 
     def get_stock_hk_fina_indicator(self, ts_code: str) -> Optional[pd.DataFrame]:
         """

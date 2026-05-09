@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""测试数据库管理器（DatabaseManager）和股票日线数据模型的 CRUD 操作与连接管理。"""
 import unittest
 import sys
 import os

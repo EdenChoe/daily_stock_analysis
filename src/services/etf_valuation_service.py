@@ -6,6 +6,10 @@ Pure business logic — receives already-fetched DataFrames,
 calculates aggregate portfolio-level PE/PB/PS using the 整体法,
 and computes multi-window historical percentiles.
 
+PE uses TTM (trailing 12 months) with quarterly de-cumulation of
+Chinese GAAP cumulative income reports. PB and PS use annual (1231)
+data — BV is point-in-time, and revenue is less quarterly-sensitive.
+
 Ported from ETF_Analysis/unified_valuation/calc_etf_valuation.py.
 """
 
@@ -39,6 +43,9 @@ class EtfValuationResult:
     """Complete ETF/index valuation result."""
     index_code: str = ""
     index_name: str = ""
+    index_category: str = ""       # e.g. "上证50", "科创50"
+    primary_indicator: str = ""    # e.g. "PB", "PE_TTM", "PS"
+    indicator_reason: str = ""     # Why this primary indicator is most relevant
     latest_period: str = ""
     data_type: str = "pure_A"  # pure_A / pure_HK / mixed
     current_pe: Optional[float] = None
@@ -69,6 +76,9 @@ class EtfValuationResult:
         return {
             'index_code': self.index_code,
             'index_name': self.index_name,
+            'index_category': self.index_category,
+            'primary_indicator': self.primary_indicator,
+            'indicator_reason': self.indicator_reason,
             'latest_period': self.latest_period,
             'data_type': self.data_type,
             'current': {
@@ -84,35 +94,96 @@ class EtfValuationResult:
         }
 
     def to_markdown_summary(self) -> str:
+        primary = self.primary_indicator
         lines = []
         cur = self.to_dict()['current']
+        pct = self.to_dict().get('percentiles', {})
+
+        metric_order = [primary] if primary else []
+        for m in ['PE_TTM', 'PB', 'PS', 'ROE']:
+            if m != primary:
+                metric_order.append(m)
+
+        def _fmt_cur(m: str) -> str:
+            v = cur.get(m)
+            if v is None:
+                return '--'
+            if m == 'PE_TTM':
+                return f'{v:.1f}'
+            if m == 'PB':
+                return f'{v:.2f}'
+            if m == 'PS':
+                return f'{v:.1f}'
+            if m == 'ROE':
+                return f'{v:.1f}%'
+            return str(v)
+
         lines.append("### 📊 指数估值分析")
         lines.append("")
-        lines.append(f"| PE_TTM | PB | PS | ROE | 所属指数 |")
-        lines.append("|--------|----|----|-----|---------|")
-        pe_s = f"{cur['PE_TTM']:.1f}" if cur['PE_TTM'] else '--'
-        pb_s = f"{cur['PB']:.2f}" if cur['PB'] else '--'
-        ps_s = f"{cur['PS']:.1f}" if cur['PS'] else '--'
-        roe_s = f"{cur['ROE']:.1f}%" if cur['ROE'] else '--'
-        lines.append(f"| {pe_s} | {pb_s} | {ps_s} | {roe_s} | {self.index_name} |")
+        if self.index_name:
+            label = f"**{self.index_name}**"
+            if self.index_category:
+                label += f"（{self.index_category}）"
+            lines.append(label)
+            lines.append("")
 
-        pct = self.to_dict().get('percentiles', {})
-        if pct:
-            lines.extend(["", "**分位点:**", ""])
-            lines.append(f"| 指标 | 1年 | 3年 | 5年 | 全历史 |")
-            lines.append(f"|------|-----|-----|-----|--------|")
-            for metric in ['PE_TTM', 'PB', 'PS']:
-                if metric in pct and pct[metric]:
-                    vals = []
-                    for w in ['1Y', '3Y', '5Y', 'ALL']:
-                        info = pct[metric].get(w, {})
-                        if info.get('percentile') is not None:
-                            zone = info.get('zone', '')
-                            vals.append(f"{info['percentile']:.0f}%{zone}")
-                        else:
-                            vals.append('--')
-                    lines.append(f"| {metric} | {vals[0]} | {vals[1]} | {vals[2]} | {vals[3]} |")
+        windows = ['3Y', '5Y', 'ALL']
+        has_any_pct = any(
+            m in pct and any(pct[m].get(w, {}).get('percentile') is not None for w in windows)
+            for m in ['PE_TTM', 'PB', 'PS']
+        )
+
+        if has_any_pct:
+            hdr = "| 指标 | 当前值 | 3年分位 | 5年分位 | 全历史分位 | 历史区间(低→高) |"
+            sep = "|------|--------|---------|---------|-----------|----------------|"
+            lines.extend([hdr, sep])
+            for metric in metric_order:
+                if metric == 'ROE':
+                    continue
+                cur_s = _fmt_cur(metric)
+                mp = pct.get(metric, {})
+                vals = []
+                his_lo = '--'
+                his_hi = '--'
+                for w in windows:
+                    info = mp.get(w, {}) or {}
+                    p_val = info.get('percentile')
+                    if p_val is not None:
+                        zone = info.get('zone', '')
+                        vals.append(f"{p_val:.0f}%（{zone}）")
+                        if w == 'ALL':
+                            lo = info.get('min')
+                            hi = info.get('max')
+                            if lo is not None and hi is not None:
+                                his_lo = f'{lo:.2f}'
+                                his_hi = f'{hi:.2f}'
+                    else:
+                        vals.append('--')
+                while len(vals) < 3:
+                    vals.append('--')
+                label = f"★ **{metric}**" if metric == primary else f"  {metric}"
+                his = f"{his_lo} → {his_hi}" if his_lo != '--' else '--'
+                lines.append(f"| {label} | {cur_s} | {vals[0]} | {vals[1]} | {vals[2]} | {his} |")
+
+            # ROE row (no percentiles, just current)
+            if 'ROE' in metric_order:
+                cur_s = _fmt_cur('ROE')
+                label = f"★ **ROE**" if primary == 'ROE' else "  ROE"
+                lines.append(f"| {label} | {cur_s} | — | — | — | — |")
+        else:
+            lines.extend([
+                "| 指标 | 当前值 |",
+                "|------|--------|",
+            ])
+            for metric in metric_order:
+                cur_s = _fmt_cur(metric)
+                label = f"★ **{metric}**" if metric == primary else metric
+                lines.append(f"| {label} | {cur_s} |")
+
         lines.append("")
+        if self.indicator_reason:
+            lines.append(f"> **{self.index_category or self.index_name}** 以 **{primary}** 为主要估值指标：{self.indicator_reason}")
+            lines.append("")
         return '\n'.join(lines)
 
     @staticmethod
@@ -319,6 +390,9 @@ class EtfValuationService:
                 'total_market_cap': 'total_mv',
                 'roe_yearly': 'roe',
             })
+            # hk_fina_indicator returns total_market_cap in 元,
+            # convert to 万元 to match A-share daily_basic total_mv unit
+            df_hk['total_mv'] = df_hk['total_mv'] / 10000
             df_hk['market'] = 'HK'
             dfs.append(df_hk)
 
@@ -340,6 +414,8 @@ class EtfValuationService:
         balancesheet_df: pd.DataFrame,
         hk_fina_df: Optional[pd.DataFrame] = None,
         roe_df: Optional[pd.DataFrame] = None,
+        cached_records: Optional[List[Dict[str, Any]]] = None,
+        index_code: str = "",
     ) -> EtfValuationResult:
         """
         Run the full index valuation pipeline.
@@ -347,23 +423,33 @@ class EtfValuationService:
         Phases:
         1. Normalize data to unified schema
         2. Build lookup tables (ts_code → financial data in 元)
-        3. Per-period aggregate calculation (整体法)
+        3. Per-period aggregate calculation (整体法) — iterates over ALL
+           daily_basic trading dates (~1200) with forward-filled weights,
+           not just weight snapshot dates (~5). Historical records are cached
+           to avoid re-computation.
         4. Multi-window percentile calculation
+
+        Args:
+            cached_records: Previously computed records from persistent cache.
+                Only dates after the latest cached date will be computed.
+            index_code: Index code for cache persistence (e.g., '000001.SH').
         """
+        import logging
+        _log = logging.getLogger(__name__)
         errors: List[str] = []
 
         # Validate input
         if weights_df is None or len(weights_df) == 0 or 'trade_date' not in weights_df.columns:
             return EtfValuationResult(errors=['No weight data available'])
 
-        # Rebuild weight map
+        # Rebuild weight map (sorted for forward-fill)
         weight_map: Dict[str, pd.DataFrame] = {}
         for d in sorted(weights_df['trade_date'].unique()):
             wd = weights_df[weights_df['trade_date'] == d]
             weight_map[d] = wd[['ts_code', 'w', 'w_pct']].copy()
+        weight_dates = sorted(weight_map.keys())
 
-        dates = sorted(weight_map.keys())
-        if not dates:
+        if not weight_dates:
             return EtfValuationResult(errors=['No weight data available'])
 
         a_stocks = sorted(weights_df[~weights_df['is_hk']]['ts_code'].unique())
@@ -373,13 +459,12 @@ class EtfValuationService:
         # Phase 1: normalize
         df_val_unified = self.normalize_valuation_data(daily_basic_df, hk_fina_df, roe_df)
 
-        # Phase 2: build lookup tables
-        net_profit_lookup = self._build_np_lookup(income_df)
-        book_value_lookup = self._build_bv_lookup(balancesheet_df)
-        revenue_lookup = self._build_rev_lookup(income_df)
-
-        # Supplement HK lookups from hk_fina_indicator
-        self._supplement_hk_lookups(hk_fina_df, net_profit_lookup, book_value_lookup, revenue_lookup)
+        # Pre-build HK lookups (static — HK financial data doesn't have
+        # the same period structure as A-share annual reports)
+        hk_np: Dict[str, float] = {}
+        hk_bv: Dict[str, float] = {}
+        hk_rev: Dict[str, float] = {}
+        self._supplement_hk_lookups(hk_fina_df, hk_np, hk_bv, hk_rev)
 
         periods = sorted(df_val_unified['period_date'].unique())
         if len(periods) == 0:
@@ -389,27 +474,70 @@ class EtfValuationService:
                 errors=['No period data available'],
             )
 
-        # Phase 3: per-period aggregate (aligned to weight dates)
-        # Use only weight dates as calculation points — daily computation is
-        # redundant when weights only refresh monthly.  Reduces ~1400
-        # iterations to ~20 with no meaningful loss in accuracy.
-        records = []
-        for wd in sorted(weight_map.keys()):
-            # Find nearest daily_basic date <= weight_date
-            candidates = [p for p in periods if p <= wd]
-            if not candidates:
-                continue
-            period = max(candidates)
-            val_p = df_val_unified[df_val_unified['period_date'] == period]
+        # Pre-index income/balancesheet by end_date for fast period-matched lookup
+        inc_by_period: Dict[str, pd.DataFrame] = {}
+        if len(income_df) > 0:
+            for ed in sorted(income_df['end_date'].unique()):
+                inc_by_period[ed] = income_df[income_df['end_date'] == ed]
+        bs_by_period: Dict[str, pd.DataFrame] = {}
+        if len(balancesheet_df) > 0:
+            for ed in sorted(balancesheet_df['end_date'].unique()):
+                bs_by_period[ed] = balancesheet_df[balancesheet_df['end_date'] == ed]
+
+        # ── Phase 2: determine which dates need computation ──────
+        # Historical records are cached; only compute dates after latest cached.
+        if cached_records:
+            latest_cached = max(r.get('period_date', '') for r in cached_records if r.get('period_date'))
+            periods_to_compute = [p for p in periods if p > latest_cached]
+            records = [r for r in cached_records if r.get('period_date', '') <= latest_cached]
+            if periods_to_compute:
+                _log.info(f"[ETF估值] 增量计算: {len(periods_to_compute)} 个新日期 (缓存 {len(records)} 条)")
+            else:
+                _log.info(f"[ETF估值] 全量缓存命中: {len(records)} 条记录，无需计算")
+        else:
+            periods_to_compute = periods
+            records = []
+            _log.info(f"[ETF估值] 首次计算: {len(periods_to_compute)} 个日期")
+
+        # Pre-build bisect index for fast weight-date lookup
+        from bisect import bisect_right
+        import numpy as np
+
+        # Phase 3: per-period aggregate (daily_basic-driven with forward-filled weights)
+        for period in periods_to_compute:
+            # Find nearest weight_date <= period (forward-fill weights)
+            idx = bisect_right(weight_dates, period) - 1
+            if idx < 0:
+                continue  # period predates all weight snapshots
+            wd = weight_dates[idx]
             weights_row = weight_map[wd]
 
+            val_p = df_val_unified[df_val_unified['period_date'] == period]
             merged = val_p.merge(weights_row[['ts_code', 'w', 'w_pct']], on='ts_code', how='inner')
             if len(merged) == 0:
                 continue
 
-            pe_val, pe_n, pe_w, pe_m, pe_pos, pe_neg = self._calc_pe_aggregate(merged, net_profit_lookup, min_cov=self.min_coverage)
-            pb_val, pb_n, pb_w, pb_m = self._calc_pb_aggregate(merged, book_value_lookup, min_cov=self.min_coverage)
-            ps_val, ps_n, ps_w, ps_m = self._calc_ps_aggregate(merged, revenue_lookup, min_cov=self.min_coverage)
+            # --- TTM NP lookup for PE (quarterly de-cumulated) ---
+            ttm_np_lookup = self._build_ttm_np_lookup(inc_by_period, wd)
+            for k, v in hk_np.items():
+                ttm_np_lookup.setdefault(k, v)
+
+            # --- Annual lookups for PB and PS (1231 only) ---
+            ann_candidates = [p for p in inc_by_period.keys() if p <= wd and p.endswith('1231')]
+            ann_period = max(ann_candidates) if ann_candidates else period
+            ann_inc_df = inc_by_period.get(ann_period, pd.DataFrame())
+            bs_period_df = bs_by_period.get(ann_period, pd.DataFrame())
+
+            bv_lookup = self._build_bv_lookup(bs_period_df)
+            rev_lookup = self._build_rev_lookup(ann_inc_df)
+            for k, v in hk_bv.items():
+                bv_lookup.setdefault(k, v)
+            for k, v in hk_rev.items():
+                rev_lookup.setdefault(k, v)
+
+            pe_val, pe_n, pe_w, pe_m, pe_pos, pe_neg = self._calc_pe_aggregate(merged, ttm_np_lookup, min_cov=self.min_coverage)
+            pb_val, pb_n, pb_w, pb_m = self._calc_pb_aggregate(merged, bv_lookup, min_cov=self.min_coverage)
+            ps_val, ps_n, ps_w, ps_m = self._calc_ps_aggregate(merged, rev_lookup, min_cov=self.min_coverage)
             roe_val, roe_n = self._calc_weighted_mean(merged, 'roe')
 
             records.append({
@@ -423,6 +551,12 @@ class EtfValuationService:
                 'n_stocks_data': len(val_p),
             })
 
+        # Persist updated records to cache
+        if index_code and len(records) > 0:
+            from src.services.etf_valuation_cache import IndexValuationRecordCache
+            rec_cache = IndexValuationRecordCache()
+            rec_cache.save_records(index_code, records)
+
         df_val = pd.DataFrame(records)
 
         # Phase 4: percentiles
@@ -430,15 +564,14 @@ class EtfValuationService:
         result.errors = errors
         return result
 
-    @staticmethod
     # ── Internal helpers ───────────────────────────────────────
 
     def _build_np_lookup(self, income_df: pd.DataFrame) -> Dict[str, float]:
         """Build net profit lookup using latest ANNUAL report (Dec 31).
 
-        Matches ETF_Analysis approach: filter to year-end reports (1231) only,
-        then take the latest per stock. Using quarterly/interim data would distort PE
-        because TTM profit must represent a full 12-month period.
+        Legacy helper — PE now uses _build_ttm_np_lookup (TTM with quarterly
+        de-cumulation) instead. This method is kept for reference and for
+        callers that specifically need annual-only NP (e.g. alternative metrics).
 
         IMPORTANT: dedup must happen PER STOCK, not on the combined DataFrame.
         Doing drop_duplicates(subset=['end_date']) on the full DataFrame removes
@@ -511,6 +644,79 @@ class EtfValuationService:
                 lookup[code] = latest['total_revenue']
         return lookup
 
+    @staticmethod
+    def _build_ttm_np_lookup(
+        inc_by_period: Dict[str, pd.DataFrame],
+        weight_date: str,
+    ) -> Dict[str, float]:
+        """Build TTM (trailing 12 months) net profit lookup.
+
+        Chinese GAAP reports income cumulatively within each fiscal year:
+          Q1 (0331) = Jan–Mar, Q2 (0630) = Jan–Jun, Q3 (0930) = Jan–Sep,
+          Q4 (1231) = Jan–Dec.
+
+        To get single-quarter NP: cumulative(end) − cumulative(prev) within
+        the same fiscal year.  Q1 is already single-quarter (fiscal reset).
+
+        TTM = sum of last 4 single-quarter NPs ≤ weight_date.
+        Requires up to 5 quarterly periods (Q−4 through Q) for de-cumulation.
+        """
+        lookup: Dict[str, float] = {}
+        if not inc_by_period:
+            return lookup
+
+        all_qs = sorted(inc_by_period.keys())
+        # Latest quarter ≤ weight_date
+        candidates = [q for q in all_qs if q <= weight_date]
+        if not candidates:
+            return lookup
+        latest_q = max(candidates)
+
+        q_idx = all_qs.index(latest_q)
+        start_idx = max(0, q_idx - 4)  # at most 5 periods (Q-4..Q)
+        quarters = all_qs[start_idx:q_idx + 1]
+        if len(quarters) < 2:
+            return lookup
+
+        # Collect income slices for the needed quarters
+        slices = []
+        for q in quarters:
+            df_q = inc_by_period.get(q)
+            if df_q is not None and len(df_q) > 0:
+                sl = df_q[['ts_code', 'n_income']].copy()
+                sl['_q'] = q
+                slices.append(sl)
+
+        if not slices:
+            return lookup
+
+        combined = pd.concat(slices, ignore_index=True)
+
+        # Pivot: rows = stock, cols = quarter, values = cumulative n_income
+        pivot = combined.pivot_table(
+            index='ts_code', columns='_q', values='n_income', aggfunc='first'
+        )
+
+        # De-cumulate: single-quarter = cumulative(end) − cumulative(prev)
+        # within the SAME fiscal year.  Q1 (first of fiscal year) stays as-is.
+        cols = sorted(pivot.columns.tolist())
+        sq = pivot.copy()
+        for i in range(1, len(cols)):
+            cur = cols[i]
+            prev = cols[i - 1]
+            if cur[:4] == prev[:4]:       # same fiscal year
+                sq[cur] = pivot[cur] - pivot[prev]
+            # else: new fiscal year → Q1, already single-quarter
+
+        # TTM = sum of last 4 single-quarter columns
+        ttm_cols = cols[-4:] if len(cols) >= 4 else cols
+        ttm = sq[ttm_cols].sum(axis=1)
+
+        for code, val in ttm.dropna().items():
+            if val > 0:
+                lookup[code] = float(val)
+        return lookup
+
     def _supplement_hk_lookups(
         self,
         hk_fina_df: pd.DataFrame,
@@ -530,16 +736,16 @@ class EtfValuationService:
             mv = latest.get('total_market_cap')
             if pd.isna(mv) or mv <= 0:
                 continue
-            mv_yuan = mv * 10000
+            # hk_fina_indicator returns values in 元 (not 万元 unlike daily_basic)
             pe = latest.get('pe_ttm')
             if pd.notna(pe) and pe != 0:
-                net_profit_lookup[code] = mv_yuan / pe
+                net_profit_lookup[code] = mv / pe
             pb = latest.get('pb_ttm')
             if pd.notna(pb) and pb > 0:
-                book_value_lookup[code] = mv_yuan / pb
+                book_value_lookup[code] = mv / pb
             oi = latest.get('operate_income')
             if pd.notna(oi) and oi > 0:
-                revenue_lookup[code] = oi * 10000
+                revenue_lookup[code] = oi  # operate_income is in 元
 
     def _compute_percentiles(
         self,
@@ -579,7 +785,7 @@ class EtfValuationService:
             percentiles={},
         )
 
-        windows = [('1Y', 1), ('3Y', 3), ('5Y', 5), ('ALL', None)]
+        windows = [('3Y', 3), ('5Y', 5), ('ALL', None)]
         for metric_name, cur_val, col in [
             ('PE_TTM', cur_pe, 'pe'),
             ('PB', cur_pb, 'pb'),

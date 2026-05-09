@@ -22,6 +22,24 @@ LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(pathname)s:%(lineno)d | %(messag
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """Windows 兼容的轮转处理器：日志文件被锁定时优雅降级到追加写入"""
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            # Windows 上文件被其他进程锁定时跳过轮转，继续追加写入
+            self.rolloverLocked = True
+
+    def emit(self, record):
+        try:
+            super().emit(record)
+        except PermissionError:
+            # 文件锁定且无法轮转时，静默丢弃日志（避免主流程被拖垮）
+            pass
+
+
 class RelativePathFormatter(logging.Formatter):
     """自定义 Formatter，输出相对路径而非绝对路径"""
 
@@ -105,7 +123,7 @@ def setup_logging(
     root_logger.addHandler(console_handler)
 
     # Handler 2: 常规日志文件（INFO 级别，10MB 轮转）
-    file_handler = RotatingFileHandler(
+    file_handler = SafeRotatingFileHandler(
         log_file,
         maxBytes=10 * 1024 * 1024,  # 10MB
         backupCount=5,
@@ -116,7 +134,7 @@ def setup_logging(
     root_logger.addHandler(file_handler)
 
     # Handler 3: 调试日志文件（DEBUG 级别，包含所有详细信息）
-    debug_handler = RotatingFileHandler(
+    debug_handler = SafeRotatingFileHandler(
         debug_log_file,
         maxBytes=50 * 1024 * 1024,  # 50MB
         backupCount=3,

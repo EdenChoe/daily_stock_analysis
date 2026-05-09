@@ -1,3 +1,4 @@
+"""测试飞书消息流回复客户端的消息分片和交互式卡片发送功能。"""
 import pytest
 
 from bot.platforms.feishu_stream import FeishuReplyClient

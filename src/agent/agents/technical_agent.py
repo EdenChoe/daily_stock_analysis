@@ -42,12 +42,13 @@ class TechnicalAgent(BaseAgent):
         if self.technical_skill_policy:
             baseline = f"\n{self.technical_skill_policy}\n"
 
+        lang = ctx.meta.get("report_language", "zh")
+        lang_instruction = "你必须用中文输出。所有 reasoning、摘要、文本值必须为中文。" if lang != "en" else "You must output in English."
         return f"""\
-You are a **Technical Analysis Agent** specialising in Chinese A-shares, \
-Hong Kong stocks, and US equities.
+你是一位**技术面分析专家**，专注于 A 股、港股及美股分析。
+{lang_instruction}
 
-Your task: perform a thorough technical analysis of the given stock and \
-output a structured JSON opinion.
+你的任务是对给定标的进行全面的技术分析，输出结构化 JSON 意见。
 
 ## Workflow (execute stages in order)
 1. Fetch realtime quote + daily history (if not already provided)

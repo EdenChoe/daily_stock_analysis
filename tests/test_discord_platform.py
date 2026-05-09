@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""测试 Discord 机器人平台的消息签名验证和交互功能。"""
 import json
 import time
 from types import SimpleNamespace

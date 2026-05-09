@@ -868,7 +868,9 @@ class Config:
     enable_etf_valuation: bool = True
     etf_valuation_timeout_seconds: float = 90.0
     etf_valuation_max_workers: int = 8
+    tushare_daily_basic_max_concurrency: int = 6  # max concurrent ETFs hitting daily_basic API; default follows MAX_WORKERS, lowered to 2 during full-recalculate
     etf_valuation_coverage_threshold: float = 50.0
+    full_recalculate: bool = False  # --full-recalculate: 增量获取数据 + 全量计算 + 放开超时
     force_rebuild_cache: bool = False  # --rebuild-cache: 跳过所有缓存, 全量重取历史数据
 
     # === Portfolio PR2: import/risk/fx settings ===
@@ -1283,7 +1285,9 @@ class Config:
         report_language_raw = cls._resolve_report_language_env_value(
             preexisting_report_language
         )
-        
+
+        _max_workers = parse_env_int(os.getenv('MAX_WORKERS'), 3, field_name='MAX_WORKERS', minimum=1)
+
         return cls(
             stock_list=stock_list,
             feishu_app_id=os.getenv('FEISHU_APP_ID'),
@@ -1498,7 +1502,7 @@ class Config:
             strategy_backtest_timeout_seconds=parse_env_float(os.getenv('STRATEGY_BACKTEST_TIMEOUT_SECONDS'), 120.0, field_name='STRATEGY_BACKTEST_TIMEOUT_SECONDS', minimum=1.0),
             log_dir=os.getenv('LOG_DIR', './logs'),
             log_level=os.getenv('LOG_LEVEL', 'INFO'),
-            max_workers=parse_env_int(os.getenv('MAX_WORKERS'), 3, field_name='MAX_WORKERS', minimum=1),
+            max_workers=_max_workers,
             debug=os.getenv('DEBUG', 'false').lower() == 'true',
             config_validate_mode=os.getenv('CONFIG_VALIDATE_MODE', 'warn').lower(),
             http_proxy=os.getenv('HTTP_PROXY'),
@@ -1595,6 +1599,13 @@ class Config:
                 os.getenv('ETF_VALUATION_MAX_WORKERS'),
                 8,
                 field_name='ETF_VALUATION_MAX_WORKERS',
+                minimum=1,
+                maximum=32,
+            ),
+            tushare_daily_basic_max_concurrency=parse_env_int(
+                os.getenv('TUSHARE_DAILY_BASIC_MAX_CONCURRENCY'),
+                _max_workers,
+                field_name='TUSHARE_DAILY_BASIC_MAX_CONCURRENCY',
                 minimum=1,
                 maximum=32,
             ),

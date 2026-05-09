@@ -70,19 +70,20 @@ class BacktestRepository:
             try:
                 if replace_existing:
                     analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
-                    key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
+                    key_pairs = sorted({(r.eval_window_days, r.engine_version, r.strategy_id) for r in results})
 
                     if analysis_ids and key_pairs:
-                        for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
-                                )
-                            )
+                        for window_days, engine_version, strat_id in key_pairs:
+                            conds = [
+                                BacktestResult.analysis_history_id.in_(analysis_ids),
+                                BacktestResult.eval_window_days == window_days,
+                                BacktestResult.engine_version == engine_version,
+                            ]
+                            if strat_id is not None:
+                                conds.append(BacktestResult.strategy_id == strat_id)
+                            else:
+                                conds.append(BacktestResult.strategy_id.is_(None))
+                            session.execute(delete(BacktestResult).where(and_(*conds)))
 
                 session.add_all(results)
                 session.commit()
@@ -198,7 +199,7 @@ class BacktestRepository:
 
     def upsert_summary(self, summary: BacktestSummary) -> None:
         """Insert or replace summary row by unique key."""
-        with self.db.get_session() as session:
+        def _upsert(session):
             existing = session.execute(
                 select(BacktestSummary)
                 .where(
@@ -236,11 +237,11 @@ class BacktestRepository:
                     "diagnostics_json",
                 ):
                     setattr(existing, attr, getattr(summary, attr))
-                session.commit()
                 return
 
             session.add(summary)
-            session.commit()
+
+        self.db._run_write_transaction("backtest_summary_upsert", _upsert)
 
     def get_summary(
         self,
@@ -345,3 +346,20 @@ class BacktestRepository:
             cutoff = datetime.now() - timedelta(days=int(days))
             conditions.append(BacktestResult.evaluated_at >= cutoff)
         return conditions
+
+    def get_strategy_summaries(self, *, code: str, eval_window_days: Optional[int] = None, engine_version: str) -> List[BacktestSummary]:
+        """Return all strategy-scoped summaries for a given stock."""
+        with self.db.get_session() as session:
+            conditions = [
+                BacktestSummary.scope == "strategy",
+                BacktestSummary.code == code,
+                BacktestSummary.engine_version == engine_version,
+            ]
+            if eval_window_days is not None:
+                conditions.append(BacktestSummary.eval_window_days == eval_window_days)
+            rows = session.execute(
+                select(BacktestSummary)
+                .where(and_(*conditions))
+                .order_by(desc(BacktestSummary.computed_at))
+            ).scalars().all()
+            return list(rows)

@@ -96,7 +96,34 @@ AGENT_SKILL_DIR=./my_skills
 
 环境变量名仍然是 `AGENT_SKILL_DIR`，这是内部统一命名后的配置入口；在产品语义上，它依然表示”自定义策略目录”。
 
+## 活跃技能清单
+
+| 技能 | 市场状态 | 用途 |
+|------|---------|------|
+| bull_trend | trending_up | 默认多头趋势分析 |
+| ma_golden_cross | trending_up | 均线金叉确认 |
+| volume_breakout | trending_up | 放量突破形态 |
+| box_oscillation | sideways | 箱体震荡交易 |
+| shrink_pullback | trending_down / sideways | 缩量回踩确认 |
+| etf_valuation | any | ETF/指数估值分位分析 |
+
+## 未启用技能（可通过 .env 恢复）
+
+以下技能在 28 只 ETF 实际运行中从未被路由匹配，当前未在 `.env` 的 `AGENT_SKILLS` 中启用：
+
+| 技能 | 原市场状态 | 未启用原因 |
+|------|-----------|-----------|
+| chan_theory | volatile | 28 次中从未检测到 volatile 状态 |
+| wave_theory | volatile | 同上 |
+| emotion_cycle | sector_hot | sector_hot 状态从未检测到 |
+| dragon_head | sector_hot | 同上，短线投机策略不适合 ETF 分析 |
+| bottom_volume | trending_down | trending_down 状态未出现 |
+| one_yang_three_yin | 无 | YAML 未配置 market_regimes，路由永远无法匹配 |
+
+如需启用某个技能，只需在 `.env` 的 `AGENT_SKILLS` 中添加其名称，重启即可生效。
+
 ## Changelog
 
+- 2026-05-08 — 通过 .env AGENT_SKILLS 控制策略加载，排除 6 个从未被调用的技能
 - 2026-05-04 — 新增 etf_valuation.yaml 估值策略配置
 - 2026-04-30 — 初始版本，支持 YAML 策略加载

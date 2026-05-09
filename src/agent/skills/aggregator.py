@@ -134,13 +134,31 @@ class SkillAggregator:
 
         skill_id = extract_skill_id(agent_name) or agent_name
         try:
-            from src.services.backtest_service import BacktestService
+            from src.config import get_config
+            from src.services.strategy_backtest_service import StrategyBacktestService
 
-            service = BacktestService()
-            summary = service.get_skill_summary(skill_id)
-            if summary and summary.get("total_evaluations", 0) >= min_samples:
-                win_rate = summary.get("win_rate", 0.5)
-                return 0.5 + win_rate
+            config = get_config()
+            eval_window = getattr(config, "strategy_backtest_eval_window_days", 30)
+
+            svc = StrategyBacktestService()
+            summaries = svc.get_all_summaries_for_skill(skill_id, eval_window_days=eval_window)
+            if not summaries:
+                return 1.0
+
+            # Aggregate across all stocks for this skill
+            total_evals = sum(s.get("total_evaluations", 0) for s in summaries)
+            if total_evals < min_samples:
+                return 1.0
+
+            # Weighted average win rate
+            total_weight = sum(s.get("total_evaluations", 1) for s in summaries)
+            weighted_wr = sum(
+                s.get("win_rate_pct", 50) * s.get("total_evaluations", 1)
+                for s in summaries
+            ) / total_weight if total_weight > 0 else 50
+
+            # Map win rate (0-100) to weight factor (0.5-1.5)
+            return 0.5 + weighted_wr / 100
         except Exception:
             logger.debug("Failed to compute backtest factor for %s", agent_name, exc_info=True)
         return 1.0

@@ -303,34 +303,29 @@ class StockTrendAnalyzer:
 
     def _calculate_rsi(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        计算 RSI 指标
+        计算 RSI 指标 (Wilder's smoothing).
 
-        公式：
-        - RS = 平均上涨幅度 / 平均下跌幅度
+        Wilder 原始公式：
+        - 初始 avg_gain / avg_loss = SMA(N)
+        - 后续 avg = (prev_avg × (N-1) + current) / N  (等价于 EMA, α=1/N)
+        - RS = avg_gain / avg_loss
         - RSI = 100 - (100 / (1 + RS))
         """
         df = df.copy()
 
         for period in [self.RSI_SHORT, self.RSI_MID, self.RSI_LONG]:
-            # 计算价格变化
             delta = df['close'].diff()
+            gain = delta.where(delta > 0, 0.0)
+            loss = (-delta).where(delta < 0, 0.0)
 
-            # 分离上涨和下跌
-            gain = delta.where(delta > 0, 0)
-            loss = -delta.where(delta < 0, 0)
+            alpha = 1.0 / period
+            avg_gain = gain.ewm(alpha=alpha, adjust=False).mean()
+            avg_loss = loss.ewm(alpha=alpha, adjust=False).mean()
 
-            # 计算平均涨跌幅
-            avg_gain = gain.rolling(window=period).mean()
-            avg_loss = loss.rolling(window=period).mean()
-
-            # 计算 RS 和 RSI
-            rs = avg_gain / avg_loss
+            rs = avg_gain / avg_loss.replace(0, float('nan'))
             rsi = 100 - (100 / (1 + rs))
+            rsi = rsi.fillna(50)
 
-            # 填充 NaN 值
-            rsi = rsi.fillna(50)  # 默认中性值
-
-            # 添加到 DataFrame
             col_name = f'RSI_{period}'
             df[col_name] = rsi
 
@@ -409,22 +404,41 @@ class StockTrendAnalyzer:
     def _analyze_volume(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
         """
         分析量能
-        
+
         偏好：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌
         """
+        import logging
+        _log = logging.getLogger(__name__)
+
         if len(df) < 5:
             return
-        
+
         latest = df.iloc[-1]
         vol_5d_avg = df['volume'].iloc[-6:-1].mean()
-        
+
+        ratio_ok = False
         if vol_5d_avg > 0:
-            result.volume_ratio_5d = float(latest['volume']) / vol_5d_avg
-        
+            ratio = float(latest['volume']) / vol_5d_avg
+            # Guard against data corruption: mixed-source volume units can
+            # produce ratios that are 3-5 orders of magnitude off, which
+            # cascades into phantom "shrink washout" buy signals.
+            if 0.01 <= ratio <= 100.0:
+                result.volume_ratio_5d = ratio
+                ratio_ok = True
+            else:
+                _log.warning(
+                    "[%s] volume_ratio_5d=%.6f implausible (vol=%s, 5d_avg=%s), "
+                    "falling back to 1.0 — likely mixed volume units",
+                    result.code, ratio, latest['volume'], vol_5d_avg,
+                )
+
+        if not ratio_ok:
+            result.volume_ratio_5d = 1.0
+
         # 判断价格变化
         prev_close = df.iloc[-2]['close']
         price_change = (latest['close'] - prev_close) / prev_close * 100
-        
+
         # 量能状态判断
         if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
             if price_change > 0:
