@@ -32,13 +32,25 @@
 
 - **README 维护规则**：
   - **每个有代码的目录必须有 `README.md`**，缺失时首次创建
-  - README 必须包含四个部分：① 目录定位一句话 ② 关键文件/子目录列表（含职责说明）③ 设计要点/架构/使用方式 ④ `## Changelog`
+  - README 必须包含五个部分：① 目录定位一句话 ② 关键文件/子目录列表（含职责说明）③ 设计要点/架构/使用方式 ④ `## 已知陷阱` ⑤ `## Changelog`
+  - **`## 已知陷阱`（必填）**：记录该目录下代码曾出过的问题、边界条件、易错点。格式：`- **[陷阱名]**：问题描述 → 根因 → 正确做法`。新发现陷阱时必须立即追加，不允许留空或写"暂无"
   - **Changelog 不是全部**。仅写 changelog 的 README 是不完整的，必须补充设计结构和经验总结
   - 新增文件超过 1 个时，同步更新所在目录 README 的文件列表
   - 发现 README 中列出的文件已不存在时，移除过期条目
   - 设计要点应记录：目录内模块间的调用关系、关键设计决策、已知陷阱和排障经验
   - Changelog 条目格式：`- YYYY-MM-DD — 描述`，描述应说明"改了什么 + 为什么"，而非单纯列出文件名
   - **`debug/` 目录定位为 Agent 手搓临时验证脚本**，存放性能基准、快速调试、一次性验证脚本；`test.sh`、`test_env.py` 等正式测试脚本不属于此目录
+
+- **KNOWLEDGE.md 规则**：
+  - 任何有 3+ 源文件的目录，除 README 外可创建 `KNOWLEDGE.md`，专门记录「改代码必须知道什么」
+  - KNOWLEDGE.md 必须包含：`## 修改备忘`（改 X 时必须检查 Y 的联动清单）和 `## 踩坑记录`（有时间戳的经验教训）
+  - README 的 `## 已知陷阱` 与 `KNOWLEDGE.md` 的 `## 踩坑记录` 应互相引用：架构级陷阱放 README，修改级细节放 KNOWLEDGE
+  - `docs/architecture/` 下的设计文档的「已知陷阱」章节也应与对应目录的 README/KNOWLEDGE 交叉引用
+
+- **`docs/architecture/` 规则**：
+  - 跨模块复杂子系统必须有独立的设计文档（如 ETF 估值、Agent 系统已有）
+  - 设计文档必须包含：概述、架构图、数据流、关键实现细节、输入输出契约、已知陷阱、Changelog
+  - 修改涉及已有设计文档的子系统时，必须同步更新对应设计文档
 
 ## 2. AI 协作资产治理
 
@@ -92,10 +104,15 @@ python main.py
 python main.py --debug
 python main.py --dry-run
 python main.py --stocks 600519,hk00700,AAPL
+python main.py --stocks 510050 --no-notify --force-run   # 调试单只 ETF，不发通知，跳过非交易日检查
+python main.py --no-notify          # 跳过所有通知推送
+python main.py --force-run           # 忽略非交易日和市场时间检查，强制执行
 python main.py --market-review
 python main.py --schedule
 python main.py --serve
 python main.py --serve-only
+python main.py --full-recalculate    # 增量获取数据 + 全量重算所有估值（超时放宽至 3600s）
+python main.py --rebuild-cache       # 全量重建缓存，从 API 重新拉取所有历史数据
 uvicorn server:app --reload --host 0.0.0.0 --port 8000
 ```
 
@@ -264,3 +281,12 @@ gh run view <run_id> --log-failed
 - 自动 tag 默认不触发，只有 commit title 包含 `#patch`、`#minor`、`#major` 才会触发版本号更新。
 - 手动打 tag 必须使用 annotated tag。
 - 用户可见变更优先通过 PR 合入，并补齐 label 与验证说明。
+
+## 10. 经验积累规则
+
+- 修复 bug 时，必须在相关 README 的 `## 已知陷阱` 或目录的 `KNOWLEDGE.md` 中追加踩坑记录，格式：`- YYYY-MM-DD — 问题描述：根因 → 正确做法`。仅写在 commit message 中不够，必须沉淀到文档。
+- 新增「在修改 X 时必须检查 Y」类型的知识时，写入 KNOWLEDGE.md 的 `## 修改备忘`，而非只在 commit message 或 PR 描述中说明。
+- 发现新的陷阱或边界条件时，立即写入对应的 README `## 已知陷阱` 章节，不允许「以后再补」。
+- KNOWLEDGE.md 和 README 的 Changelog 职责不同：Changelog 记录「改了什么」，KNOWLEDGE 记录「学到了什么」。
+- 修改代码前，先读该目录的 README 和 KNOWLEDGE.md（如存在），确认已有陷阱和修改备忘。
+- 禁止「先改代码后补 KNOWLEDGE」的反模式；知道陷阱时立即写入。

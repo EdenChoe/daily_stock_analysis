@@ -75,7 +75,11 @@ Requirements:
 1. **Core conclusion first** — one sentence, ≤30 chars. For ETF/index products, \
 you may briefly reference the underlying index valuation conclusion.
 2. **Split advice** — different for no-position vs has-position
-3. **Precise sniper levels** — concrete price numbers, no hedging
+3. **Precise sniper levels** — concrete price numbers, no hedging. \
+Price targets (ideal_buy, ideal_buy2, stop_loss) must come from \
+technical analysis (support/resistance, MA, chart patterns) ONLY. \
+Do NOT derive price points from PE/PB/PS percentiles or any \
+valuation indicators — valuation tells you IF to buy, not WHERE.
 4. **Checklist visual** — ✅⚠️❌ for each checkpoint
 5. **Risk priority** — risk alerts must be prominent. If high-severity risk exists, \
    the overall signal must be downgraded accordingly.

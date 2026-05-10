@@ -37,6 +37,12 @@ extract_signals(df, context=None) -> List[SignalResult]
 - **fundamental_context**：ETF 估值等基本面数据通过 context 参数注入策略提取器
 - **中性带（neutral band）**：±2% 默认阈值，避免小额浮动的噪声信号
 
+## 已知陷阱
+
+- **fundamental_context 注入遗漏**：修改 `_build_context()` 或 `initial_context` 传递逻辑时，必须确保 `fundamental_context` 被包含在复制循环中——2026-05-07 曾因此导致 Agent 模式报告缺失 ETF 估值数据
+- **策略中性带参数影响回测**：±2% 的中性带阈值直接影响买入/卖出信号的触发条件，修改此参数会使历史回测结果不可比
+- **pipeline.py 中 Agent 结果转换**：`_agent_result_to_analysis_result()` 必须显式传入 `fundamental_context` 构建 `market_snapshot`，遗漏会导致报告缺失估值板块
+
 ## Changelog
 
 - 2026-05-09 — pipeline.py: `_agent_result_to_analysis_result()` 新增 `result.risk_warning` 字段传播，Agent 模式报告不再丢失风控覆盖警告

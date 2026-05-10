@@ -53,9 +53,15 @@ bot/
 │   ├── __init__.py
 │   ├── base.py             # 命令抽象基类
 │   ├── analyze.py          # /analyze 股票分析
-│   ├── market.py           # /market 大盘复盘
+│   ├── ask.py              # /ask 单轮提问
+│   ├── batch.py            # /batch 批量分析自选股
+│   ├── chat.py             # /chat 多轮策略对话
 │   ├── help.py             # /help 帮助信息
-│   └── status.py           # /status 系统状态
+│   ├── history.py          # /history 历史分析查询
+│   ├── market.py           # /market 大盘复盘
+│   ├── research.py         # /research 深度研究
+│   ├── status.py           # /status 系统状态
+│   └── strategies.py       # /strategies 策略列表
 └── platforms/              # 平台适配器
     ├── __init__.py
     ├── base.py             # 平台抽象基类
@@ -190,6 +196,16 @@ class CommandDispatcher:
 | /market | /m, 大盘 | 大盘复盘 | `/market` |
 
 | /batch | /b, 批量 | 批量分析自选股 | `/batch` |
+
+| /ask | /q, 提问 | 单轮提问 | `/ask 600519 RSI指标如何` |
+
+| /chat | /c, 对话 | 多轮策略对话 | `/chat` |
+
+| /history | /h, 历史 | 历史分析查询 | `/history 600519` |
+
+| /research | /r, 研究 | 深度研究 | `/research 600519 行业竞争格局` |
+
+| /strategies | 无 | 查看可用策略列表 | `/strategies` |
 
 | /help | /h, 帮助 | 显示帮助信息 | `/help` |
 

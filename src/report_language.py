@@ -500,7 +500,7 @@ def get_signal_level(advice: Any, score: Any, language: Optional[str]) -> tuple[
     if canonical == "hold":
         return (_OPERATION_ADVICE_TRANSLATIONS["hold"][normalized_language], "🟡", "hold")
     if canonical == "watch":
-        return (_OPERATION_ADVICE_TRANSLATIONS["watch"][normalized_language], "⚪", "watch")
+        return (_OPERATION_ADVICE_TRANSLATIONS["watch"][normalized_language], "🟡", "watch")
     if canonical == "reduce":
         return (_OPERATION_ADVICE_TRANSLATIONS["reduce"][normalized_language], "🟠", "reduce")
     if canonical in {"sell", "strong_sell"}:

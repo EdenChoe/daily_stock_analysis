@@ -1005,9 +1005,17 @@ class NotificationService(
                         ])
                     # 量能分析
                     if vol_data:
+                        vol_ratio = vol_data.get('volume_ratio', 'N/A')
+                        vol_ratio_str = f"{labels['volume_ratio_label']} {vol_ratio}" if vol_ratio != 'N/A' else ""
+                        turnover = vol_data.get('turnover_rate', 'N/A')
+                        turnover_str = f"{labels['turnover_rate_label']} {turnover}%" if turnover != 'N/A' else ""
+                        sep = " | " if vol_ratio_str and turnover_str else ""
+                        vol_line = f"**{labels['volume_label']}**: {vol_ratio_str}{sep}{turnover_str}"
+                        if vol_data.get('volume_status'):
+                            vol_line += f" ({vol_data['volume_status']})" if vol_ratio_str else f" {vol_data['volume_status']}"
+                        vol_line = vol_line.rstrip()
                         report_lines.extend([
-                            f"**{labels['volume_label']}**: {labels['volume_ratio_label']} {vol_data.get('volume_ratio', 'N/A')} ({vol_data.get('volume_status', '')}) | "
-                            f"{labels['turnover_rate_label']} {vol_data.get('turnover_rate', 'N/A')}%",
+                            vol_line,
                             f"💡 *{vol_data.get('volume_meaning', '')}*",
                             "",
                         ])
@@ -1183,7 +1191,7 @@ class NotificationService(
                 # 核心决策（一句话）
                 one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
                 if one_sentence:
-                    lines.append(f"📌 **{one_sentence[:80]}**")
+                    lines.append(f"📌 **{one_sentence if len(one_sentence) <= 100 else one_sentence[:97] + '...'}**")
                     lines.append("")
                 
                 # 重要信息区（舆情+基本面）
@@ -1394,13 +1402,10 @@ class NotificationService(
         for r in sorted_results:
             _, emoji, _ = self._get_signal_level(r)
             name = self._get_display_name(r, report_language)
-            dash = r.dashboard or {}
-            core = dash.get('core_conclusion', {}) or {}
-            one = (core.get('one_sentence') or r.analysis_summary or '')[:60]
             lines.append(
                 f"**{name}({r.code})** {emoji} "
                 f"{localize_operation_advice(r.operation_advice, report_language)} | "
-                f"{labels['score_label']} {r.sentiment_score} | {one}"
+                f"{labels['score_label']} {r.sentiment_score}"
             )
         lines.append("")
         lines.append(f"*{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")

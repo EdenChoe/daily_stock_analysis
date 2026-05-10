@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
+- [修复] 邮件通知多项修复：摘要行操作建议过长时退回信号映射（不再拼接 one_sentence 导致超长行）；核心结论显示限制 80→100 字符 + 超长显式加 `...`；⚪ 灰色图标统一为 🟡；量比/换手率 N/A 时不显示对应字段
+- [修复] 策略回测表全中文化（Strategy→策略 / Win Rate→胜率 等），且仅展示当前启用技能的回测数据
+- [改进] DecisionAgent 买卖点估值隔离：prompt 新增规则（ideal_buy/stop_loss 必须来自技术分析不得参考 PE/PB 分位）；orchestrator 移除 `ideal_buy_if_valuation_improves` 后备键
+- [改进] 市场状态检测优化：sideways 条件从 `35 <= trend_score <= 65` 收紧为 `40 <= trend_score <= 60`；volatile（量能 heavy）检测提前到 sideways 之前，避免被 broad sideways 误吞
 - [修复] ETF 估值 income/balancesheet 缓存覆盖度采样修复：从单只股票（a_codes[0]）改为多只采样（5-6 只）取缓存日期并集，避免单只股数据完整导致误判"全量缓存命中"而跳过 API 拉取（399967 中证军工 pe_n 从 6 → 全量；512890 红利低波 pe_n 从 19% → 100%）；`--full-recalculate` 时也强制重取 income/balancesheet（此前仅 `force_rebuild` 触发全量拉取）
 - [修复] RiskAgent `_inject_cached_data()` override：ETF/指数标的下排除 `fundamental_context`（PE/PB 历史分位数据）注入 LLM 上下文，防止估值分位数据泄露到风控 LLM 产生虚假"估值偏高"风险 flag
 - [修复] ETF 风控强化：P1 — ETF 仅当有 high 级别风险 flag 时才触发 signal 降级（ETF 风控 agent 仅见技术面数据，medium flag 过于脆弱，LLM 在细微上下文差异下可翻转）；P2 — ETF 改用渐进式扣分（hold -10 / sell -20 / strong_sell -30）替代硬 band clamp 强制压入 [20,39]，保留分数相对排序

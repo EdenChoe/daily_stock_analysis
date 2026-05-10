@@ -89,10 +89,10 @@ class SkillRouter:
                 return "trending_up"
             if ma_alignment == "bearish" and trend_score <= 30:
                 return "trending_down"
-            if ma_alignment == "neutral" or 35 <= trend_score <= 65:
-                return "sideways"
-            if volume_status == "heavy" and 30 < trend_score < 70:
+            if volume_status == "heavy":
                 return "volatile"
+            if ma_alignment == "neutral" or 40 <= trend_score <= 60:
+                return "sideways"
 
         if ctx.meta.get("sector_hot"):
             return "sector_hot"

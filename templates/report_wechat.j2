@@ -19,7 +19,7 @@
 
 {% set one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary %}
 {% if one_sentence %}
-📌 **{{ one_sentence[:80] }}**
+📌 **{{ one_sentence if one_sentence|length <= 100 else one_sentence[:97] + '...' }}**
 {% endif %}
 
 {% if intel.get('earnings_outlook') %}

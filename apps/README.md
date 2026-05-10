@@ -6,7 +6,7 @@
 
 | 目录 | 技术栈 | 说明 |
 |------|--------|------|
-| `dsa-web/` | Angular | Web 前端界面 |
+| `dsa-web/` | Vite + React + TypeScript | Web 前端界面 |
 | `dsa-desktop/` | Electron | 桌面端应用（Windows/Mac/Linux） |
 
 ## 设计要点

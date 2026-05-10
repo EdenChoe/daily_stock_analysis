@@ -34,6 +34,16 @@ DataFetcherManager
 - 每个 Fetcher 通过 `is_available()` 报告可用性
 - 单一数据源失败不阻塞整体流程
 
+## 已知陷阱
+
+- **A/H 股成交量单位不同**：Tushare A 股 `volume` 是手（需 ×100）、`amount` 是千元（需 ×1000），港股无此转换。`_normalize_data` 中通过 `if not is_hk` 分支处理，漏掉则港股成交量膨胀 100 倍
+- **代码被规范化两次**：Manager 层 `normalize_stock_code()` 先转换，各 Fetcher 内部再转换。新增 Fetcher 时必须接收已规范化的代码
+- **Sina/Tencent 行情解析硬编码字段偏移**：上游 API 格式变化会静默解析出错误数据
+- **`_SUPPLEMENT_FIELDS` 必须手动同步**：新增 `UnifiedRealtimeQuote` 字段后必须添加到此列表
+- **AkShare 模块级缓存无线程安全保护**：`_realtime_cache` 和 `_etf_realtime_cache` 是普通 dict
+
+详细踩坑记录见 `KNOWLEDGE.md`，详细设计见 `docs/architecture/data-provider-fallback.md`。
+
 ## Changelog
 
 - 2026-05-10 — base.py: income/balancesheet 缓存覆盖度采样修复：从单只股票（a_codes[0]）改为多只采样（5-6 只）取缓存日期的并集，避免单只股数据完整导致误判"全量缓存命中"而跳过 API 拉取（Issue: 399967 pe_n=6）；--full-recalculate 时也强制重取 income/balancesheet（此前仅 force_rebuild 触发全量拉取）

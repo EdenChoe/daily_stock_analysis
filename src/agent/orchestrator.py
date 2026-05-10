@@ -796,6 +796,11 @@ class AgentOrchestrator:
             if not selected:
                 return []
 
+            # Update skills_requested with the router's actual selection,
+            # then re-inject backtest data filtered to only these skills.
+            ctx.meta["skills_requested"] = selected
+            self._inject_strategy_backtest(ctx, ctx.stock_code)
+
             from src.agent.skills.skill_agent import SkillAgent
             agents = []
             for skill_id in selected[:3]:  # cap at 3 concurrent skills
@@ -906,17 +911,28 @@ class AgentOrchestrator:
             from src.services.strategy_backtest_service import StrategyBacktestService
             svc = StrategyBacktestService()
             summaries = svc.get_all_summaries(stock_code)
+            # Filter to strategies with actual backtest data
             active = [s for s in summaries if s.get("total_evaluations", 0) > 0]
             if not active:
                 logger.debug("[Orchestrator] %s: no strategy backtest data available", stock_code)
                 return
 
+            # Further filter to only the skills currently enabled (if known)
+            enabled_skills = set(ctx.meta.get("skills_requested", []) or [])
+            if enabled_skills:
+                active = [s for s in active
+                         if (s.get("id") or s.get("strategy_id") or "") in enabled_skills]
+
+            if not active:
+                logger.debug("[Orchestrator] %s: no enabled-strategy backtest data", stock_code)
+                return
+
             # Build a compact markdown table for prompt injection
             lines = [
-                "## Strategy Backtest History",
+                "## 策略回测历史",
                 "",
-                "| Strategy | Mode | Signals | Win Rate | Avg Return | Max Drawdown | Sharpe |",
-                "|----------|------|---------|----------|------------|--------------|--------|",
+                "| 策略 | 模式 | 信号数 | 胜率 | 平均收益 | 最大回撤 | 夏普 |",
+                "|------|------|--------|------|----------|----------|------|",
             ]
             for s in active:
                 sid = s.get("id", s.get("strategy_id", ""))
@@ -940,8 +956,8 @@ class AgentOrchestrator:
             top3 = scored[:3]
             if top3:
                 lines.append("")
-                lines.append("**Top strategies by composite score (Sharpe×0.5 + WinRate×0.5):**")
-                lines.append(", ".join(f"{s.get('name', s.get('id', ''))}(score={c:.2f})" for c, s in top3))
+                lines.append("**综合评分最佳策略 (夏普×0.5 + 胜率×0.5):**")
+                lines.append(", ".join(f"{s.get('name', s.get('id', ''))}(得分={c:.2f})" for c, s in top3))
 
             backtest_text = "\n".join(lines)
             ctx.set_data("strategy_backtest_summary", backtest_text)
@@ -1144,7 +1160,6 @@ class AgentOrchestrator:
 
         ideal_buy = _pick_first_level(
             sniper.get("ideal_buy"),
-            key_levels.get("ideal_buy_if_valuation_improves"),
             key_levels.get("ideal_buy"),
             key_levels.get("support"),
             key_levels.get("immediate_support"),
@@ -1800,7 +1815,12 @@ def _default_position_size(signal: str) -> str:
 
 def _normalize_operation_advice_value(value: Any, signal: str) -> str:
     if isinstance(value, str) and value.strip():
-        return value.strip()
+        text = value.strip()
+        if len(text) <= 30:
+            return text
+        # Long operation_advice likely contains analysis text instead of a
+        # concise buy/hold/sell signal — fall back to the canonical mapping.
+        return _signal_to_operation(signal)
     return _signal_to_operation(signal)
 
 

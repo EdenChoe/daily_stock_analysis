@@ -21,8 +21,15 @@ class BaseAgent:
         """执行分析，返回结构化结果"""
 ```
 
+## 已知陷阱
+
+- **RiskAgent ETF 数据泄露**：`BaseAgent._inject_cached_data()` 默认将所有 `ctx.data` 注入 LLM 上下文。ETF/指数下 `fundamental_context`（PE/PB 分位数据）即使 prompt 明确要求忽略，仍会占据上下文窗口并可能偏差 LLM 判断。RiskAgent 已 override 该方法排除此字段，新增 Agent 时需评估是否也需类似过滤。
+- **DecisionAgent `core_conclusion` 类型不稳定**：LLM 有时返回 str 而非 dict，`str.get()` 会触发 AttributeError 导致整个 JSON 解析失败。`post_process` 已加 `isinstance(core_raw, dict)` 守卫，但根本原因是 prompt 约束不足。
+- **LLM 字符限制不可靠**：prompt 中的字符限制（如 `≤50 chars`）仅是建议，LLM 经常超限。post_process 的硬截断是必要的安全网，但截断添加的 `"..."` 会在通知中呈现为截断标记。两类限制应保持一致。
+
 ## Changelog
 
+- 2026-05-10 — DecisionAgent prompt 新增买卖点估值隔离规则：ideal_buy/stop_loss 必须来自技术分析，不得参考 PE/PB 分位值；`operation_advice` 规范化：超 30 字的操作建议退回信号映射，防止邮件摘要行过长
 - 2026-05-10 — RiskAgent 新增 `_inject_cached_data()` override：ETF/指数标的下排除 `fundamental_context`（PE/PB 分位数据）注入 LLM 上下文，防止估值数据泄露导致风控 LLM 产生虚假估值风险 flag
 - 2026-05-09 — DecisionAgent post_process 修复 `str.get()` 崩溃：core_conclusion 字段 LLM 有时返回 str 而非 dict，新增 `isinstance(core_raw, dict)` 守卫，防止整个 Agent 报告 JSON 解析失败
 - 2026-05-08 — DecisionAgent 修复 `one_sentence` 被 LLM 截断：提示词字符限制强化 + post_process 后处理硬截断保护

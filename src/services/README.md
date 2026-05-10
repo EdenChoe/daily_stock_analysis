@@ -42,6 +42,15 @@ PE 采用**整体法 + TTM**：`PE = Σ(成分股总市值_元) / Σ(TTM净利�
 - 亏损股处理：负利润股票仍计入分母（减小分母），与其在指数中的经济权重一致
 - 分位窗口：仅 3Y/5Y/ALL（已移除 1Y 窗口）
 
+## 已知陷阱
+
+- **PE TTM 分位点样本量不足**：部分指数成分股季度利润表数据稀疏，全年仅 ~6 个 PE 数据点，计算的百分位统计意义极弱。`_compute_percentiles` 末尾有 n<10 守卫，清空所有估值指标
+- **per-stock 去重**：在合并后的 DataFrame 上 `drop_duplicates(subset=['end_date'])` 会丢弃不同股票的同日期数据，必须按 `ts_code` 分组后各自去重
+- **look-ahead bias**：权重日期匹配必须对应财报期间，否则会使用未来数据计算分位点
+- **`result.errors = errors` 覆盖问题**：Python list 赋值是引用替换而非合并，追加错误时必须用 `extend` 而非 `=` 赋值
+
+详细踩坑记录见 `KNOWLEDGE.md`，详细设计见 `docs/architecture/etf-valuation.md`。
+
 ## Changelog
 
 - 2026-05-10 — `_compute_percentiles` 新增 PE_TTM 5Y 样本量守卫：n<10 时清空所有估值指标（PE/PB/PS/ROE=null, percentiles={}），标记为无效估值数据，防止稀疏数据产生的伪分位值误导 LLM 决策；修复 `result.errors = errors` 覆盖 `_compute_percentiles` 已有 errors 的 bug

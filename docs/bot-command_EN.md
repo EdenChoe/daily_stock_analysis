@@ -61,8 +61,10 @@ bot/
 │   ├── ask.py              # /ask — single-turn question
 │   ├── batch.py            # /batch — batch watchlist analysis
 │   ├── chat.py             # /chat — multi-turn strategy chat
+│   ├── history.py          # /history — analysis history query
 │   ├── market.py           # /market — market review
-│   ├── help.py             # /help — help text
+│   ├── research.py         # /research — deep research
+│   ├── strategies.py       # /strategies — list available strategies
 │   └── status.py           # /status — system status
 └── platforms/              # Platform adapters
     ├── __init__.py
@@ -156,7 +158,10 @@ class BotCommand(ABC):
 | `/ask` | Single-turn question about a stock or the market | `/ask what is RSI for AAPL` |
 | `/batch` | Batch-analyze your configured watchlist | `/batch` |
 | `/chat` | Multi-turn strategy chat (maintains conversation context) | `/chat` |
+| `/history` | View analysis history for a stock | `/history 600519` |
 | `/market` | Market review (A-shares / US stocks) | `/market` |
+| `/research` | Deep research on a stock or topic | `/research 600519 competitive landscape` |
+| `/strategies` | List available strategy skills | `/strategies` |
 | `/help` | Show help text | `/help` |
 | `/status` | Show system status | `/status` |
 
