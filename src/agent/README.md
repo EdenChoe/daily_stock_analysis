@@ -46,6 +46,7 @@ AI Agent 系统，负责将分析任务分解给多个专业 Agent 协同完成�
 
 ## Changelog
 
+- 2026-05-10 — orchestrator.py ETF 风控强化：P1 修复 ETF 仅当有 high 级别风险 flag 时才触发 signal 降级（ETF 风控 agent 仅见技术面数据，medium flag 过于脆弱）；P2 修复 ETF 改用渐进式扣分（-10/-20/-30）替代硬 band clamp，保留分数相对排序而非强制压入 [20,39]
 - 2026-05-08 — pipeline.py `_agent_result_to_analysis_result` 新增 market_snapshot 构建，Agent 模式报告可渲染 ETF 估值表
 - 2026-05-08 — DecisionAgent 修复 `one_sentence` 截断：提示词字符限制强化 + post_process 后处理截断保护 + call_with_tools 新增 max_tokens=8192
 - 2026-05-08 — llm_adapter.py / analyzer.py LLM 调用增加同模型重试机制（最多 3 次，指数退避），避免瞬时错误导致整体失败

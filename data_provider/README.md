@@ -36,6 +36,7 @@ DataFetcherManager
 
 ## Changelog
 
+- 2026-05-10 — base.py: income/balancesheet 缓存覆盖度采样修复：从单只股票（a_codes[0]）改为多只采样（5-6 只）取缓存日期的并集，避免单只股数据完整导致误判"全量缓存命中"而跳过 API 拉取（Issue: 399967 pe_n=6）；--full-recalculate 时也强制重取 income/balancesheet（此前仅 force_rebuild 触发全量拉取）
 - 2026-05-09 — base.py: get_capital_flow_context() 和 get_dragon_tiger_context() 入口新增 _is_etf_code() 守卫，防止 ETF 代码被作为个股传入底层 API（此前仅在 get_fundamental_context() 层面做了 shortcut，这两个公开接口也可被独立调用）
 - 2026-05-09 — tushare_fetcher.py 新增 BoundedSemaphore 控制 batch_get_stock_daily_basic() 并发上限，跟随 MAX_WORKERS 默认值，--full-recalculate/--rebuild-cache 时降为 2，缓解多 ETF 并发争抢 Tushare API
 - 2026-05-08 — base.py 新增 Tushare 优先数据流：_try_tushare_capital_flow / _try_tushare_dragon_tiger，资金流向/龙虎榜优先走 Tushare，失败回退 akshare

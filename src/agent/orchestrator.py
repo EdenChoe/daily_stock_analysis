@@ -1519,16 +1519,22 @@ class AgentOrchestrator:
         risk_opinion = next((op for op in reversed(ctx.opinions) if op.agent_name == "risk"), None)
         risk_raw = risk_opinion.raw_data if risk_opinion and isinstance(risk_opinion.raw_data, dict) else {}
 
+        is_index_etf = bool(ctx.meta.get("is_index_etf"))
         adjustment = str(risk_raw.get("signal_adjustment") or "").lower()
         has_high_flag = any(str(flag.get("severity", "")).lower() == "high" for flag in ctx.risk_flags)
         has_medium_flag = any(str(flag.get("severity", "")).lower() in ("medium", "high") for flag in ctx.risk_flags)
         veto_buy = bool(risk_raw.get("veto_buy")) or adjustment == "veto" or has_high_flag
 
+        # ETF risk agent only sees technical data; its medium flags are too
+        # brittle (LLM can flip on subtle context differences).  Require a
+        # high-severity flag before acting on an ETF risk override.
+        effective_medium_flag = has_high_flag if is_index_etf else has_medium_flag
+
         current_signal = normalize_decision_signal(dashboard.get("decision_type", "hold"))
         new_signal = current_signal
         if veto_buy and current_signal == "buy":
             new_signal = "hold"
-        elif adjustment == "downgrade_one" and has_medium_flag:
+        elif adjustment == "downgrade_one" and effective_medium_flag:
             new_signal = _downgrade_signal(current_signal, steps=1)
         elif adjustment == "downgrade_two" and has_high_flag:
             new_signal = _downgrade_signal(current_signal, steps=2)
@@ -1549,7 +1555,17 @@ class AgentOrchestrator:
             score = int(sentiment_score)
         except (TypeError, ValueError):
             score = 50
-        dashboard["sentiment_score"] = _adjust_sentiment_score(score, new_signal)
+
+        if is_index_etf:
+            # ETF: gradual deduction instead of hard band clamp.
+            # Band clamping maps any score to [20,39] for sell, creating a
+            # "39 cliff" where the original score is erased.  A deduction
+            # preserves the relative ranking while still flagging risk.
+            _deductions = {"hold": -10, "sell": -20, "strong_sell": -30}
+            score = max(5, score + _deductions.get(new_signal, 0))
+        else:
+            score = _adjust_sentiment_score(score, new_signal)
+        dashboard["sentiment_score"] = score
 
         operation_advice = dashboard.get("operation_advice")
         if isinstance(operation_advice, str):

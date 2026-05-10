@@ -157,6 +157,32 @@ class RiskAgent(BaseAgent):
 
         return "\n".join(parts)
 
+    def _inject_cached_data(self, ctx: AgentContext) -> str:
+        """Override to exclude fundamental_context for ETF/index stocks.
+
+        Valuation data (PE/PB percentiles) is not a legitimate risk input for
+        ETFs — the system prompt already instructs the LLM to ignore it, but
+        having the data in the context window still biases the risk judgment.
+        """
+        is_index_etf = bool(ctx.meta.get("is_index_etf"))
+        parts: list = []
+        for key, value in ctx.data.items():
+            if value is None:
+                continue
+            if is_index_etf and key == "fundamental_context":
+                continue
+            try:
+                serialised = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                serialised = str(value)
+            if len(serialised) > 8000:
+                serialised = serialised[:8000] + "...(truncated)"
+            parts.append(f"[Pre-fetched: {key}]\n{serialised}")
+        memory_context = self._build_memory_context(ctx)
+        if memory_context:
+            parts.append(memory_context)
+        return "\n\n".join(parts) if parts else ""
+
     def post_process(self, ctx: AgentContext, raw_text: str) -> Optional[AgentOpinion]:
         parsed = try_parse_json(raw_text)
         if parsed is None:

@@ -561,7 +561,7 @@ class EtfValuationService:
 
         # Phase 4: percentiles
         result = self._compute_percentiles(df_val, a_stocks, hk_stocks)
-        result.errors = errors
+        result.errors = result.errors + errors
         return result
 
     # ── Internal helpers ───────────────────────────────────────
@@ -810,5 +810,19 @@ class EtfValuationService:
                 result.percentiles[metric_name][win_name] = self.calc_percentiles(
                     series, cur_val
                 )
+
+        # Insufficient data check: if PE_TTM 5Y has < 10 data points the
+        # percentile is statistically meaningless — invalidate all valuation.
+        pe_5y = result.percentiles.get('PE_TTM', {}).get('5Y')
+        if pe_5y is not None and pe_5y.n < 10:
+            result.current_pe = None
+            result.current_pb = None
+            result.current_ps = None
+            result.current_roe = None
+            result.percentiles = {}
+            result.errors.append(
+                f'PE_TTM 5Y sample too small (n={pe_5y.n}), '
+                f'valuation data suppressed as unreliable'
+            )
 
         return result

@@ -2801,18 +2801,25 @@ class DataFetcherManager:
                         if date_min <= p <= effective_date_max:
                             all_income_periods.append(p)
 
-                # 确定缺失的报告期（用第一只 A 股作为采样, 检查所有期间）
+                # 确定缺失的报告期
+                # 采样多只成分股（非首只）的缓存覆盖度取并集，避免单只股数据完整
+                # 导致误判"全量缓存命中"而跳过拉取（Issue: 399967 pe_n=6）。
                 missing_periods_income: List[str] = []
-                if force_rebuild:
+                if force_rebuild or full_recalc:
                     missing_periods_income = list(all_income_periods)
                 elif a_codes:
-                    sample = cache.load_stock_cache('income', a_codes[0])
-                    cached_set = set()
-                    if sample and sample.get('records'):
-                        for r in sample['records']:
-                            ed = r.get('end_date', '')
-                            cached_set.add(ed)
-                    missing_periods_income = [p for p in all_income_periods if p not in cached_set]
+                    n_sample = min(5, len(a_codes))
+                    step = max(1, len(a_codes) // n_sample)
+                    sample_codes = [a_codes[i] for i in range(0, len(a_codes), step)][:n_sample]
+                    if a_codes[-1] not in sample_codes:
+                        sample_codes.append(a_codes[-1])
+                    union_cached: set = set()
+                    for code in sample_codes:
+                        entry = cache.load_stock_cache('income', code)
+                        if entry and entry.get('records'):
+                            for r in entry['records']:
+                                union_cached.add(r.get('end_date', ''))
+                    missing_periods_income = [p for p in all_income_periods if p not in union_cached]
 
                 if missing_periods_income:
                     logger.info(
@@ -2852,16 +2859,22 @@ class DataFetcherManager:
                     bs_end_year = int(effective_date_max[:4])
                     all_bs_periods = [f'{y}1231' for y in range(start_year, bs_end_year + 1)]
                     missing_periods_bs: List[str] = []
-                    if force_rebuild:
+                    if force_rebuild or full_recalc:
                         missing_periods_bs = list(all_bs_periods)
                     elif a_codes:
-                        sample = cache.load_stock_cache('balancesheet', a_codes[0])
+                        n_sample = min(5, len(a_codes))
+                        step = max(1, len(a_codes) // n_sample)
+                        sample_codes = [a_codes[i] for i in range(0, len(a_codes), step)][:n_sample]
+                        if a_codes[-1] not in sample_codes:
+                            sample_codes.append(a_codes[-1])
                         cached_set = set()
-                        if sample and sample.get('records'):
-                            for r in sample['records']:
-                                ed = r.get('end_date', '')
-                                if ed.endswith('1231'):
-                                    cached_set.add(ed)
+                        for code in sample_codes:
+                            entry = cache.load_stock_cache('balancesheet', code)
+                            if entry and entry.get('records'):
+                                for r in entry['records']:
+                                    ed = r.get('end_date', '')
+                                    if ed.endswith('1231'):
+                                        cached_set.add(ed)
                         missing_periods_bs = [p for p in all_bs_periods if p not in cached_set]
 
                     if missing_periods_bs:

@@ -116,7 +116,18 @@ for code in annual['ts_code'].unique():
 
 百分位含义：当前值在历史上低于多少比例的值。如 PE 在 ALL 窗口分位 15%，表示历史上 15% 的时间 PE 更低，85% 的时间 PE 更高，即当前处于低估区间。
 
-### 7. 估值区间分类
+### 7. 样本量不足守卫（N<10 Suppression）
+
+部分指数（如中证军工 399967）因成分股季度利润表数据稀疏，TTM 去累计法仅能在年报节点（1231）产出有效 PE，导致全年仅有 ~6 个 PE 数据点。此时计算的百分位（如"5Y 分位 80%"）统计意义极弱，会误导 LLM 决策。
+
+**守卫逻辑**（`_compute_percentiles` 末尾）：
+- 检查 PE_TTM 5Y 窗口的样本数 `n`
+- 若 `n < 10`：将 `current_pe/pb/ps/roe` 全部置为 `None`，清空 `percentiles`，追加 error 说明
+- 下游（Markdown 渲染、Agent prompt 注入）检测到 `current_pe is None` 时跳过估值板块展示
+
+**影响**：11 只指数被标记为无效估值，13 只指数有充分数据继续正常展示。
+
+### 8. 估值区间分类
 
 | 百分位 | 区间标签 |
 |--------|----------|
@@ -182,6 +193,12 @@ for code in annual['ts_code'].unique():
 - 积累更多历史分位数据点（n=5 → ~1200）
 - 每日运行后增量追加新交易日数据
 
+**收入/资产负债缓存覆盖度采样**（`DataFetcherManager.get_etf_valuation()`）：
+
+判断哪些报告期需要从 API 拉取时，不再只检查第一只 A 股成分股（`a_codes[0]`）的缓存——单只股票数据完整不代表整个指数的所有成分股数据都完整。改为均匀采样 5-6 只成分股，取所有采样股缓存日期的并集与全量报告期需求比对，任一报告期在任何采样股中缺失即触发拉取。
+
+`--full-recalculate`（`config.full_recalculate`）现在也与 `--rebuild-cache`（`config.force_rebuild_cache`）一样强制重取 income/balancesheet，而非走采样路径。
+
 ### 全量重建（--rebuild-cache）
 
 `python main.py --rebuild-cache`：跳过所有缓存检查，放开超时限制（3600s），从 Tushare API 全量重取所有历史数据并覆盖写入缓存。适用于：
@@ -203,6 +220,8 @@ for code in annual['ts_code'].unique():
 
 ## Changelog
 
+- 2026-05-10 — 新增 PE_TTM 5Y 样本量不足守卫（n<10 时清空全部估值指标，标记为无效数据）；修复 `result.errors` 覆盖 bug
+- 2026-05-10 — income/balancesheet 缓存覆盖度采样修复：单只股票 → 多只采样取并集；`--full-recalculate` 时也强制重取
 - 2026-05-09 — 新增 daily_basic 并发控制：BoundedSemaphore 限流 batch_get_stock_daily_basic()，全量重建时降为 2，解决多 ETF 并发争抢 Tushare API 导致估值耗时指数增长
 - 2026-05-08 — 新增 IndexValuationRecordCache 持久化记录缓存，计算从权重日期驱动改为 daily_basic 驱动（n=5 → ~1200）；新增 --full-recalculate 参数
 - 2026-05-07 — PE 改为 TTM 季度去累计法（中国会计准则累计利润 → 单季度 → TTM），PB/PS 保持年度法

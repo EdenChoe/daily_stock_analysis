@@ -23,6 +23,7 @@ class BaseAgent:
 
 ## Changelog
 
+- 2026-05-10 — RiskAgent 新增 `_inject_cached_data()` override：ETF/指数标的下排除 `fundamental_context`（PE/PB 分位数据）注入 LLM 上下文，防止估值数据泄露导致风控 LLM 产生虚假估值风险 flag
 - 2026-05-09 — DecisionAgent post_process 修复 `str.get()` 崩溃：core_conclusion 字段 LLM 有时返回 str 而非 dict，新增 `isinstance(core_raw, dict)` 守卫，防止整个 Agent 报告 JSON 解析失败
 - 2026-05-08 — DecisionAgent 修复 `one_sentence` 被 LLM 截断：提示词字符限制强化 + post_process 后处理硬截断保护
 - 2026-05-06 — RiskAgent 支持 ETF/指数识别，仅执行技术面风控（跳过不适用维度）

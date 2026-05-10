@@ -44,6 +44,7 @@ PE 采用**整体法 + TTM**：`PE = Σ(成分股总市值_元) / Σ(TTM净利�
 
 ## Changelog
 
+- 2026-05-10 — `_compute_percentiles` 新增 PE_TTM 5Y 样本量守卫：n<10 时清空所有估值指标（PE/PB/PS/ROE=null, percentiles={}），标记为无效估值数据，防止稀疏数据产生的伪分位值误导 LLM 决策；修复 `result.errors = errors` 覆盖 `_compute_percentiles` 已有 errors 的 bug
 - 2026-05-08 — 新增 IndexValuationRecordCache 持久化记录缓存，calculate() 从权重日期驱动改为 daily_basic 驱动（n=5 → ~1200），支持增量计算
 - 2026-05-07 — PE 改为 TTM 季度去累计法，PB/PS 保持年度法；移除 1Y 分位窗口
 - 2026-05-07 — PE/PB/PS 分位点修复 look-ahead bias：权重日期按期间匹配财报
