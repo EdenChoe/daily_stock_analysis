@@ -25,7 +25,7 @@ import pandas as pd
 from src.config import get_config, Config
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import normalize_stock_code, _is_etf_code
+from data_provider.base import normalize_stock_code, _is_etf_code, DataFetchError
 from data_provider.realtime_types import ChipDistribution
 from src.analyzer import GeminiAnalyzer, AnalysisResult, fill_chip_structure_if_needed, fill_price_position_if_needed
 from src.data.stock_mapping import STOCK_NAME_MAP
@@ -115,6 +115,9 @@ class StockAnalysisPipeline:
                 searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
                 news_max_age_days=self.config.news_max_age_days,
                 news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
+                qwen_search_api_key=self.config.qwen_search_api_key,
+                qwen_search_base_url=self.config.qwen_search_base_url,
+                qwen_search_model=self.config.qwen_search_model,
             )
         except Exception as exc:
             logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
@@ -371,6 +374,24 @@ class StockAnalysisPipeline:
                     df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
                     # Enrich ETF volume with underlying index volume for accurate technical analysis
                     df = self._enrich_etf_volume_with_index(df, code, stock_name)
+                    # Check if volume enrichment failed — volume is unreliable
+                    # Fail-closed: abort entire stock analysis, don't proceed with bad volume data
+                    volume_unreliable = getattr(df, 'attrs', {}).get('volume_unreliable', False)
+                    if volume_unreliable:
+                        reason = getattr(df, 'attrs', {}).get('volume_unreliable_reason', '未知原因')
+                        logger.error(
+                            "%s(%s) 成交量数据不可靠，终止分析: %s",
+                            stock_name, code, reason,
+                        )
+                        return AnalysisResult(
+                            code=code,
+                            name=stock_name,
+                            success=False,
+                            error_message=f"成交量数据不可靠: {reason}",
+                            sentiment_score=0,
+                            trend_prediction='N/A',
+                            operation_advice='失败',
+                        )
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(df, realtime_quote, code)
@@ -400,11 +421,19 @@ class StockAnalysisPipeline:
             if self.search_service is not None and self.search_service.is_available:
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
 
+                # ETF: 提取指数名称用于扩展搜索
+                _idx_name = None
+                if isinstance(fundamental_context, dict) and fundamental_context.get('etf_valuation'):
+                    _idx_name = fundamental_context['etf_valuation'].get('valuation', {}).get('index_name')
+                    if _idx_name == '?':
+                        _idx_name = None
+
                 # 使用多维度搜索（最多5次搜索）
                 intel_results = self.search_service.search_comprehensive_intel(
                     stock_code=code,
                     stock_name=stock_name,
-                    max_searches=5
+                    max_searches=5,
+                    index_name=_idx_name,
                 )
 
                 # 格式化情报报告
@@ -545,7 +574,15 @@ class StockAnalysisPipeline:
         except Exception as e:
             logger.error(f"{stock_name}({code}) 分析失败: {e}")
             logger.exception(f"{stock_name}({code}) 详细错误信息:")
-            return None
+            return AnalysisResult(
+                code=code,
+                name=stock_name,
+                success=False,
+                error_message=f"分析异常: {e}",
+                sentiment_score=0,
+                trend_prediction='N/A',
+                operation_advice='失败',
+            )
 
     def _assemble_debug_report(self, code: str, name: str, fundamental_context: Optional[Dict]) -> None:
         """Assemble per-stock debug JSON files into a markdown report."""
@@ -1019,10 +1056,16 @@ class StockAnalysisPipeline:
             # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
             if self.search_service is not None and self.search_service.is_available:
                 try:
+                    _agent_idx_name = None
+                    if isinstance(fundamental_context, dict) and fundamental_context.get('etf_valuation'):
+                        _agent_idx_name = fundamental_context['etf_valuation'].get('valuation', {}).get('index_name')
+                        if _agent_idx_name == '?':
+                            _agent_idx_name = None
                     news_response = self.search_service.search_stock_news(
                         stock_code=code,
                         stock_name=resolved_stock_name,
-                        max_results=5
+                        max_results=5,
+                        index_name=_agent_idx_name,
                     )
                     if news_response.success and news_response.results:
                         query_context = self._build_query_context(query_id=query_id)
@@ -1527,7 +1570,15 @@ class StockAnalysisPipeline:
         except Exception as e:
             # 捕获所有异常，确保单股失败不影响整体
             logger.exception(f"[{code}] 处理过程发生未知异常: {e}")
-            return None
+            return AnalysisResult(
+                code=code,
+                name=f"股票{code}",
+                success=False,
+                error_message=f"处理异常: {e}",
+                sentiment_score=0,
+                trend_prediction='N/A',
+                operation_advice='失败',
+            )
         finally:
             reset_frozen_target_date(token)
     
@@ -1606,7 +1657,8 @@ class StockAnalysisPipeline:
             )
         
         results: List[AnalysisResult] = []
-        
+        failed_items: List[AnalysisResult] = []
+
         # 使用线程池并发处理
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
@@ -1623,7 +1675,7 @@ class StockAnalysisPipeline:
                 ): code
                 for code in stock_codes
             }
-            
+
             # 收集结果
             for idx, future in enumerate(as_completed(future_to_code)):
                 code = future_to_code[future]
@@ -1642,6 +1694,19 @@ class StockAnalysisPipeline:
                             f"[{code}] 分析结果标记为失败，不计入汇总: "
                             f"{result.error_message or '未知原因'}"
                         )
+                        failed_items.append(result)
+                    elif not dry_run:
+                        # result is None without explicit failure — treat as error
+                        logger.warning(f"[{code}] 分析返回空结果")
+                        failed_items.append(AnalysisResult(
+                            code=code,
+                            name=f"股票{code}",
+                            success=False,
+                            error_message="分析流程返回空结果（可能趋势分析失败）",
+                            sentiment_score=0,
+                            trend_prediction='N/A',
+                            operation_advice='失败',
+                        ))
 
                     # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
                     if idx < len(stock_codes) - 1 and analysis_delay > 0:
@@ -1654,6 +1719,16 @@ class StockAnalysisPipeline:
 
                 except Exception as e:
                     logger.error(f"[{code}] 任务执行失败: {e}")
+                    if not dry_run:
+                        failed_items.append(AnalysisResult(
+                            code=code,
+                            name=f"股票{code}",
+                            success=False,
+                            error_message=f"任务执行异常: {e}",
+                            sentiment_score=0,
+                            trend_prediction='N/A',
+                            operation_advice='失败',
+                        ))
         
         # 统计
         elapsed_time = time.time() - start_time
@@ -1680,22 +1755,23 @@ class StockAnalysisPipeline:
         logger.info(f"成功: {success_count}, 失败: {fail_count}, 耗时: {elapsed_time:.2f} 秒")
         
         # 保存报告到本地文件（无论是否推送通知都保存）
-        if results and not dry_run:
-            self._save_local_report(results, report_type)
+        if (results or failed_items) and not dry_run:
+            self._save_local_report(results, report_type, failed_items=failed_items)
 
         # 发送通知（单股推送模式下跳过汇总推送，避免重复）
-        if results and send_notification and not dry_run:
+        if (results or failed_items) and send_notification and not dry_run:
             if single_stock_notify:
                 # 单股推送模式：只保存汇总报告，不再重复推送
                 logger.info("单股推送模式：跳过汇总推送，仅保存报告到本地")
-                self._send_notifications(results, report_type, skip_push=True)
+                self._send_notifications(results, report_type, skip_push=True, failed_items=failed_items)
             elif merge_notification:
                 # 合并模式（Issue #190）：仅保存，不推送，由 main 层合并个股+大盘后统一发送
                 logger.info("合并推送模式：跳过本次推送，将在个股+大盘复盘后统一发送")
-                self._send_notifications(results, report_type, skip_push=True)
+                self._send_notifications(results, report_type, skip_push=True, failed_items=failed_items)
             else:
-                self._send_notifications(results, report_type)
-        
+                self._send_notifications(results, report_type, failed_items=failed_items)
+
+        self.failed_items = failed_items
         return results
 
     def _send_single_stock_notification(
@@ -1740,34 +1816,72 @@ class StockAnalysisPipeline:
         self,
         results: List[AnalysisResult],
         report_type: ReportType = ReportType.SIMPLE,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> None:
         """保存分析报告到本地文件（与通知推送解耦）"""
         try:
             report = self._generate_aggregate_report(results, report_type)
+            report = self._maybe_append_failure_section(report, failed_items)
             filepath = self.notifier.save_report_to_file(report)
             logger.info(f"决策仪表盘日报已保存: {filepath}")
         except Exception as e:
             logger.error(f"保存本地报告失败: {e}")
+
+    @staticmethod
+    def _generate_failure_section(failed_items: List[AnalysisResult]) -> str:
+        """生成分析失败标的的 Markdown 段落"""
+        if not failed_items:
+            return ""
+        lines = [
+            "",
+            "---",
+            "",
+            "## ⚠️ 分析失败标的",
+            "",
+            f"> 以下 **{len(failed_items)}** 只标的本轮分析未成功完成，未纳入上述汇总：",
+            "",
+            "| 标的 | 代码 | 失败原因 |",
+            "|------|------|----------|",
+        ]
+        for item in failed_items:
+            name = (item.name or item.code or "?")
+            code = item.code or "?"
+            reason = item.error_message or "未知错误"
+            # Truncate overly long reasons for table readability
+            if len(reason) > 120:
+                reason = reason[:117] + "..."
+            lines.append(f"| {name} | {code} | {reason} |")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _maybe_append_failure_section(report: str, failed_items: Optional[List[AnalysisResult]]) -> str:
+        if not failed_items:
+            return report
+        section = StockAnalysisPipeline._generate_failure_section(failed_items)
+        return report + "\n" + section
 
     def _send_notifications(
         self,
         results: List[AnalysisResult],
         report_type: ReportType = ReportType.SIMPLE,
         skip_push: bool = False,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> None:
         """
         发送分析结果通知
-        
+
         生成决策仪表盘格式的报告
-        
+
         Args:
             results: 分析结果列表
             skip_push: 是否跳过推送（仅保存到本地，用于单股推送模式）
+            failed_items: 分析失败的标的列表，追加在报告末尾
         """
         try:
             logger.info("生成决策仪表盘日报...")
             report = self._generate_aggregate_report(results, report_type)
-            
+            report = self._maybe_append_failure_section(report, failed_items)
+
             # 跳过推送（单股推送模式 / 合并模式：报告已由 _save_local_report 保存）
             if skip_push:
                 return

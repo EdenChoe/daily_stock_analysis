@@ -13,6 +13,10 @@
 - 改 akshare 列名映射时，必须验证 EM/Sina/Tencent 三种源的最新列名是否与代码一致——akshare 版本升级可能导致列名变化
 - 改 `volume_ratio` 计算逻辑时，注意 BaseFetcher 的 `volume_ratio` 是位移比（当日 vs 前5日均量），不是盘中实时量比
 - 改港股成交量/额时，注意 A 股有 ×100/×1000 的单位转换，港股没有
+- **ETF 成交量增强 fallback 链**：`enrich_etf_volume_with_index()` 的调用顺序为 Tushare → AkShare → YFinance → 标记 `volume_unreliable`，pipeline 检测到此标记时返回 `AnalysisResult(success=False, error_message=...)` 终止该标的分析，`run()` 收集所有失败项并追加到通知报告末尾「⚠️ 分析失败标的」表格
+- **AkShare 指数代码映射**：`_A_INDEX_SYMBOL_MAP` 和 `_HK_INDEX_SYMBOL_MAP` 中新增指数时，必须同步更新映射和测试
+- **YFinance 全球指数映射**：`_GLOBAL_INDEX_YF_MAP` 映射 Tushare 全球指数代码到 YFinance ticker，新增指数时必须同步更新此映射和 `us_index_mapping.py`
+- **海外指数（NDX/SPX/N225 等）**：YFinance 作为第三级 fallback；HSSCITI.HI 无免费数据源，确认不可获取
 
 ## 踩坑记录
 
@@ -23,4 +27,7 @@
 - **2026-05-10** — AkShare 模块级缓存无线程安全保护：`_realtime_cache` 和 `_etf_realtime_cache` 是普通 dict，多线程并发访问可能竞态 → 根因：缺少 threading.Lock，正确做法是加锁或使用线程安全容器
 - **2026-05-10** — ETF 估值管线中 `batch_get_stock_daily_basic` 按年分段请求，单年段失败会导致整批回退到逐股线程模式，消耗大量 API 配额 → 根因：无部分结果容错，正确做法是逐段容错保留成功部分
 - **2026-05-10** — `_etf_index_cache` 无驱逐机制：长期运行进程中缓存会无限增长 → 根因：缺少 TTL 或 LRU 策略，正确做法是加 TTL 过期清理
+- **2026-05-10** — ETF 成交量增强 fallback 设计：Tushare `index_daily` 对新指数（980092.SZ、970070.SZ）和港股指数（HSTECH.HI）返回空，AkShare `stock_zh_index_daily` 和 `stock_hk_index_daily_sina` 可获取成交量。修改后 fallback 链为 Tushare→AkShare→标记 `volume_unreliable`，pipeline 检测到标记时终止趋势分析而非使用不可靠数据
+- **2026-05-10** — 6 只 ETF 标的指数成交量数据源覆盖情况：980092.SZ/970070.SZ（AkShare 可获取）、HSTECH.HI（AkShare Sina 可获取）、HSSCITI.HI（AkShare 无映射代码，确认不可获取）、NDX.NASDAQ/SPTR500N.OTH（YFinance 第三级 fallback 可获取）、N225.JT（YFinance 第三级 fallback 可获取）
+- **2026-05-10** — ETF 成交量增强 fallback 链扩展为三级：Tushare → AkShare → YFinance。YFinance `_GLOBAL_INDEX_YF_MAP` 负责将 Tushare 全球指数代码（NDX.NASDAQ 等）映射到 YFinance ticker（^NDX 等），确保全球指数 ETF 的成交量可获取
 - **2026-05-10** — 基本面预算消耗不均：`get_fundamental_context` 按优先级消费预算，如果估值（realtime quote）消耗过多时间，后续区块（growth, earnings）可能直接得到 0 预算而立即失败 → 根因：预算分配策略不感知阶段耗时，正确做法是为每阶段设定预算百分比或最低保障

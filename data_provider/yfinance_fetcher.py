@@ -732,6 +732,112 @@ class YfinanceFetcher(BaseFetcher):
             return self._get_us_stock_quote_from_stooq(stock_code)
 
 
+# Tushare 全球指数代码 → YFinance ticker 映射
+    # 用于 ETF 成交量增强的第三级 fallback（Tushare → AkShare → YFinance）
+    _GLOBAL_INDEX_YF_MAP = {
+        'NDX.NASDAQ': '^NDX',
+        'SPTR500N.OTH': '^GSPC',
+        'N225.JT': '^N225',
+        'IXIC.NASDAQ': '^IXIC',
+        'DJI.NYSE': '^DJI',
+    }
+
+    def get_index_daily_data(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+    ) -> Optional[pd.DataFrame]:
+        """
+        Fetch global index daily OHLCV from Yahoo Finance.
+
+        Used as third fallback in ETF volume enrichment chain:
+        Tushare → AkShare → YFinance → volume_unreliable
+
+        Only handles global indices (NDX, SPX, N225, etc.).
+        A-share and HK indices are handled by Tushare/AkShare.
+
+        Args:
+            index_code: Index ts_code, e.g. 'NDX.NASDAQ', 'N225.JT'
+            start_date: Start date in YYYY-MM-DD format
+            end_date: End date in YYYY-MM-DD format
+
+        Returns:
+            DataFrame with STANDARD_COLUMNS, or None on failure.
+        """
+        yf_ticker = self._GLOBAL_INDEX_YF_MAP.get(index_code)
+
+        if yf_ticker is None:
+            logger.debug("[YFinance] get_index_daily_data 不支持指数 %s", index_code)
+            return None
+
+        try:
+            import yfinance as yf
+
+            logger.info("[ETF成交量] YFinance 获取全球指数日线: %s → %s, %s~%s",
+                        index_code, yf_ticker, start_date, end_date)
+
+            df = yf.download(
+                tickers=yf_ticker,
+                start=start_date,
+                end=end_date,
+                progress=False,
+                auto_adjust=True,
+                multi_level_index=True,
+            )
+
+            if df is None or df.empty:
+                logger.warning("[ETF成交量] YFinance 返回空: %s → %s", index_code, yf_ticker)
+                return None
+
+            df = df.copy()
+
+            if isinstance(df.columns, pd.MultiIndex):
+                ticker_level = df.columns.get_level_values(1)
+                mask = ticker_level == yf_ticker
+                if mask.any():
+                    df = df.loc[:, mask].copy()
+                df.columns = df.columns.get_level_values(0)
+
+            col_map = {
+                'Open': 'open',
+                'High': 'high',
+                'Low': 'low',
+                'Close': 'close',
+                'Volume': 'volume',
+            }
+            df = df.rename(columns=col_map)
+
+            if 'Date' in df.columns:
+                df['date'] = pd.to_datetime(df['Date'])
+            elif df.index.name == 'Date' or isinstance(df.index, pd.DatetimeIndex):
+                df['date'] = df.index
+                df = df.reset_index(drop=True)
+
+            for c in ('open', 'high', 'low', 'close', 'volume'):
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors='coerce')
+
+            if 'volume' not in df.columns:
+                logger.warning("[ETF成交量] YFinance 指数 %s 无 volume 列", index_code)
+                return None
+
+            df['code'] = index_code
+
+            keep = [c for c in (['code'] + list(STANDARD_COLUMNS)) if c in df.columns]
+            df = df[keep]
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+
+            df = df.dropna(subset=['close', 'volume'])
+
+            logger.info("[ETF成交量] YFinance 全球指数日线获取成功: %s, rows=%d", index_code, len(df))
+            return df
+
+        except Exception as e:
+            logger.warning("[ETF成交量] YFinance get_index_daily_data %s 失败: %s", index_code, e)
+            return None
+
+
 if __name__ == "__main__":
     # 测试代码
     logging.basicConfig(level=logging.DEBUG)

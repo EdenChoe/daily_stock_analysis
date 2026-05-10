@@ -38,7 +38,7 @@ Manager 按优先级遍历可用 Fetcher：
 **特殊路由**：
 - 美股：跳过常规优先级循环，直接选择 YFinance 或 LongBridge
 - 港股实时行情：双源路由（Longbridge + AkShare），primary 和 secondary 互换补充
-- ETF 成交量增强：仅 TushareFetcher 提供 `resolve_etf_index()` 和 `get_index_daily_data()`
+- ETF 成交量增强：三级 fallback（Tushare → AkShare → YFinance），详见下文
 
 ### 2. 实时行情 Fallback（get_realtime_quote）
 
@@ -140,6 +140,34 @@ ETF 估值数据获取有独立的 fallback 和缓存策略，详见 `docs/archi
 - **`_etf_index_cache` 无驱逐机制**：长期运行进程中缓存无限增长
 - **双重常量不一致风险**：`base.py` 和各 fetcher 中 `_is_hk_market()`、`_is_etf_code()` 等工具函数有重复定义，逻辑必须保持同步
 
+## ETF 成交量增强 Fallback
+
+ETF 自身成交量仅反映产品申赎活跃度，不代表板块真实资金流向。需要用标的指数成交量替换：
+
+```
+Pipeline.analyze_stock()
+    → DataFetcherManager.enrich_etf_volume_with_index(df, code)
+        1. TushareFetcher.resolve_etf_index(code) → 解析 ETF→指数映射
+        2. TushareFetcher.get_index_daily_data(index_code) → A/H 股指数日线
+        3. AkshareFetcher.get_index_daily_data(index_code) → A/H 股指数 fallback
+        4. YfinanceFetcher.get_index_daily_data(index_code) → 全球指数 fallback (NDX/SPX/N225)
+        5. 三级均失败 → df.attrs['volume_unreliable'] = True → pipeline 终止趋势分析
+```
+
+### 指数数据源覆盖情况
+
+| 指数代码 | 指数名称 | Tushare | AkShare | YFinance |
+|---------|---------|---------|---------|-----------|
+| 000016.SH | 上证50 | ✅ | ✅ (stock_zh_index_daily) | — |
+| 980092.SZ | 国证自由现金流 | ❌ 空 | ✅ (stock_zh_index_daily) | — |
+| 970070.SZ | 国证生物医药 | ❌ 空 | ✅ (stock_zh_index_daily) | — |
+| HSTECH.HI | 恒生科技 | ❌ 空 | ✅ (stock_hk_index_daily_sina) | — |
+| HSSCITI.HI | 恒生港股通科技 | ❌ 空 | ❌ 无映射 | — |
+| NDX.NASDAQ | 纳斯达克100 | ❌ vol=nan | ❌ 不支持 | ✅ (^NDX) |
+| SPTR500N.OTH | 标普500总回报 | ❌ vol=nan | ❌ 不支持 | ✅ (^GSPC) |
+| N225.JT | 日经225 | ❌ vol=nan | ❌ 不支持 | ✅ (^N225) |
+
 ## Changelog
 
+- 2026-05-10 — 新增 ETF 成交量增强三级 fallback 章节（Tushare → AkShare → YFinance → volume_unreliable），覆盖度表格
 - 2026-05-10 — 初始版本：覆盖 Fallback 机制、优先级、熔断限流、数据规范化、已知陷阱

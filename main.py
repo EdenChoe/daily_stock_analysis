@@ -544,6 +544,10 @@ def run_full_analysis(
                     results,
                     getattr(config, 'report_type', 'simple'),
                 )
+                # Append failure section for merge notification path
+                dashboard_content = StockAnalysisPipeline._maybe_append_failure_section(
+                    dashboard_content, getattr(pipeline, 'failed_items', None)
+                )
                 parts.append(f"# 🚀 个股决策仪表盘\n\n{dashboard_content}")
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
@@ -590,6 +594,10 @@ def run_full_analysis(
                     dashboard_content = pipeline.notifier.generate_aggregate_report(
                         results,
                         getattr(config, 'report_type', 'simple'),
+                    )
+                    # Append failure section for feishu doc path
+                    dashboard_content = StockAnalysisPipeline._maybe_append_failure_section(
+                        dashboard_content, getattr(pipeline, 'failed_items', None)
                     )
                     full_content += f"# 🚀 个股决策仪表盘\n\n{dashboard_content}"
 

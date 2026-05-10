@@ -22,8 +22,10 @@
 - 部分脚本会调用 Tushare API，需要有效的 `TUSHARE_TOKEN`
 - 输出的调试报告写入 `reports/debug/`
 - **`test.sh`、`test_env.py` 等正式测试脚本不属于本目录**，保留在根目录或 `tests/` 中
+- 临时验证脚本用完即弃：ETF 成交量 fallback 验证脚本（test_akshare_final.py 等）已清理
 
 ## Changelog
 
+- 2026-05-10 — 清理 ETF 成交量 fallback 临时验证脚本（10 个 .py + 2 个 .json）
 - 2026-05-08 — debug_valuation.py 从根目录移入，修正 sys.path 指向项目根目录
 - 2026-05-07 — 创建目录，移入 bench_valuation.py

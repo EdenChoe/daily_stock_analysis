@@ -238,6 +238,9 @@ class SearchServiceConcurrencyTestCase(unittest.TestCase):
             news_max_age_days=3,
             news_strategy_profile="short",
             anspire_api_keys=[],
+            qwen_search_api_key=None,
+            qwen_search_base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            qwen_search_model="qwen3.6-plus",
         )
 
         created = []

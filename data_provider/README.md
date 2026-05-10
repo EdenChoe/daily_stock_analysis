@@ -38,7 +38,8 @@ DataFetcherManager
 
 - **A/H 股成交量单位不同**：Tushare A 股 `volume` 是手（需 ×100）、`amount` 是千元（需 ×1000），港股无此转换。`_normalize_data` 中通过 `if not is_hk` 分支处理，漏掉则港股成交量膨胀 100 倍
 - **代码被规范化两次**：Manager 层 `normalize_stock_code()` 先转换，各 Fetcher 内部再转换。新增 Fetcher 时必须接收已规范化的代码
-- **Sina/Tencent 行情解析硬编码字段偏移**：上游 API 格式变化会静默解析出错误数据
+- **ETF 成交量增强 fallback 链**：Tushare `index_daily` → AkShare（A 股用 `stock_zh_index_daily`，港股用 `stock_hk_index_daily_sina`）→ YFinance（全球指数 NDX/SPX/N225）→ 标记 `volume_unreliable`。若三者均失败，DataFrame 标记 `volume_unreliable=True`，pipeline 据此终止趋势分析
+- **ETF 指数数据源覆盖**：980092.SZ/970070.SZ（AkShare 可获取）、HSTECH.HI（AkShare Sina 可获取）、HSSCITI.HI（无免费数据源，不可获取）、NDX.NASDAQ/SPTR500N.OTH/N225.JT（YFinance fallback 可获取）
 - **`_SUPPLEMENT_FIELDS` 必须手动同步**：新增 `UnifiedRealtimeQuote` 字段后必须添加到此列表
 - **AkShare 模块级缓存无线程安全保护**：`_realtime_cache` 和 `_etf_realtime_cache` 是普通 dict
 
@@ -57,6 +58,9 @@ DataFetcherManager
 - 2026-05-07 — tushare_fetcher.py: 速率限制默认值 80 → 500（最高配额）
 - 2026-05-07 — base.py get_etf_valuation(): income/balancesheet 增量缓存 + 中间预算检查点 + force_rebuild_cache 跳过缓存逻辑
 - 2026-05-08 — base.py get_etf_valuation(): 支持 --full-recalculate 增量获取数据 + 全量计算；index_daily 返回空时新增 warning；balancesheet_vip 未来日期修复
+- 2026-05-10 — base.py: ETF 成交量增强 fallback 链扩展为三级（Tushare → AkShare → YFinance），YFinance 新增 get_index_daily_data() 获取全球指数日线数据
+- 2026-05-10 — yfinance_fetcher.py: 新增 _GLOBAL_INDEX_YF_MAP 和 get_index_daily_data()，支持 NDX.NASDAQ/SPTR500N.OTH/N225.JT 全球指数 fallback
+- 2026-05-10 — us_index_mapping.py: 新增 N225（日经225指数）映射
 - 2026-05-06 — tushare_fetcher.py 新增 get_index_daily_data()，支持获取标的指数日线数据用于 ETF 成交量增强
 - 2026-05-04 — base.py 修改：ETF 估值数据获取增强
 - 2026-04-30 — 新增 fundamental_adapter.py，统一基本面数据接口

@@ -1805,6 +1805,219 @@ class AkshareFetcher(BaseFetcher):
             logger.error(f"[Akshare] 新浪接口获取板块排行也失败: {e}")
             return None
 
+    # ------------------------------------------------------------------
+    # Index daily data (A-share & HK indices)
+    # ------------------------------------------------------------------
+
+    # A股指数代码 → akshare stock_zh_index_daily 的 symbol 格式
+    _A_INDEX_SYMBOL_MAP = {
+        # 新指数（Tushare 未收录）
+        "980092.SZ": "sz980092",
+        "970070.SZ": "sz970070",
+    }
+
+    # 港股指数代码 → akshare stock_hk_index_daily_sina 的 symbol 格式
+    _HK_INDEX_SYMBOL_MAP = {
+        "HSTECH.HI": "HSTECH",
+        "HSI.HI": "HSI",
+        "HSSCITI.HI": None,  # 无直接对应新浪代码
+    }
+
+    def get_index_daily_data(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+    ) -> Optional[pd.DataFrame]:
+        """
+        Fetch index daily OHLCV from AkShare.
+
+        Supports:
+        - A-share indices (.SZ, .SH, .CSI suffixes) via stock_zh_index_daily
+        - HK indices (.HI suffix) via stock_hk_index_daily_sina
+        - Global indices (NDX, SPX, etc.): NOT supported, returns None
+
+        Used as fallback when Tushare index_daily returns empty for
+        indices like 980092.SZ (国证自由现金流) or HSTECH.HI (恒生科技).
+
+        Args:
+            index_code: Index ts_code, e.g. '980092.SZ', 'HSTECH.HI'
+            start_date: Start date in YYYY-MM-DD format
+            end_date: End date in YYYY-MM-DD format
+
+        Returns:
+            DataFrame with STANDARD_COLUMNS, or None on failure.
+            Volume unit: shares (A-share) / HKD amount (HK share lot).
+        """
+        import akshare as ak
+
+        try:
+            self._set_random_user_agent()
+            self._enforce_rate_limit()
+
+            if index_code.endswith((".SZ", ".SH", ".CSI")):
+                return self._get_a_index_daily(index_code, start_date, end_date, ak)
+            elif index_code.endswith(".HI"):
+                return self._get_hk_index_daily(index_code, start_date, end_date, ak)
+            else:
+                logger.debug("[Akshare] get_index_daily_data 不支持海外指数 %s", index_code)
+                return None
+
+        except Exception as e:
+            logger.warning("[Akshare] get_index_daily_data %s 失败: %s", index_code, e)
+            return None
+
+    def _get_a_index_daily(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+        ak,
+    ) -> Optional[pd.DataFrame]:
+        """A-share index daily data via stock_zh_index_daily."""
+        # Map ts_code to akshare symbol
+        ak_symbol = self._A_INDEX_SYMBOL_MAP.get(index_code)
+
+        if ak_symbol is None:
+            # Infer symbol from ts_code
+            code, suffix = index_code.split(".")
+            if suffix == "SH":
+                ak_symbol = f"sh{code}"
+            elif suffix == "SZ":
+                ak_symbol = f"sz{code}"
+            elif suffix == "CSI":
+                ak_symbol = f"sh{code}"  # CSI indices often on SH
+            else:
+                logger.warning("[Akshare] 无法推断 A 股指数 symbol: %s", index_code)
+                return None
+
+        logger.info("[ETF成交量] AkShare 获取 A 股指数日线: symbol=%s, %s~%s", ak_symbol, start_date, end_date)
+
+        logger.info("[ETF成交量] AkShare 获取 A 股指数日线: symbol=%s, %s~%s", ak_symbol, start_date, end_date)
+
+        # stock_zh_index_daily 不支持 start_date/end_date 参数，
+        # 返回全量数据后在本地按日期过滤
+        df = ak.stock_zh_index_daily(symbol=ak_symbol)
+
+        if df is None or df.empty:
+            logger.warning("[ETF成交量] AkShare stock_zh_index_daily 返回空: %s", ak_symbol)
+            return None
+
+        df = df.copy()
+
+        # Normalize columns
+        col_map = {}
+        for c in df.columns:
+            cl = c.lower().strip()
+            if cl in ("date", "datetime", "日期", "交易日期"):
+                col_map[c] = "date"
+            elif cl in ("open", "开盘", "今开"):
+                col_map[c] = "open"
+            elif cl in ("high", "最高"):
+                col_map[c] = "high"
+            elif cl in ("low", "最低"):
+                col_map[c] = "low"
+            elif cl in ("close", "收盘", "昨收"):
+                col_map[c] = "close"
+            elif cl in ("volume", "成交量"):
+                col_map[c] = "volume"
+            elif cl in ("amount", "成交额"):
+                col_map[c] = "amount"
+            elif cl in ("pct_chg", "涨跌幅"):
+                col_map[c] = "pct_chg"
+
+        df = df.rename(columns=col_map)
+
+        if "date" in df.columns:
+            df["date"] = pd.to_datetime(df["date"])
+        if "volume" in df.columns:
+            df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
+        if "amount" in df.columns:
+            df["amount"] = pd.to_numeric(df["amount"], errors="coerce")
+        for c in ("open", "high", "low", "close", "pct_chg"):
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+
+        df["code"] = index_code
+
+        keep = [c for c in (["code"] + list(STANDARD_COLUMNS)) if c in df.columns]
+        df = df[keep]
+        df = df.sort_values("date", ascending=True).reset_index(drop=True)
+
+        logger.info("[ETF成交量] AkShare A 股指数日线获取成功: %s, rows=%d", index_code, len(df))
+        return df
+
+    def _get_hk_index_daily(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+        ak,
+    ) -> Optional[pd.DataFrame]:
+        """HK index daily data via stock_hk_index_daily_sina."""
+        ak_symbol = self._HK_INDEX_SYMBOL_MAP.get(index_code)
+
+        if ak_symbol is None:
+            logger.warning("[Akshare] 无新浪代码映射: %s，跳过 AkShare 港股指数获取", index_code)
+            return None
+
+        logger.info("[ETF成交量] AkShare 获取港股指数日线: symbol=%s", ak_symbol)
+
+        df = ak.stock_hk_index_daily_sina(symbol=ak_symbol)
+
+        if df is None or df.empty:
+            logger.warning("[ETF成交量] AkShare stock_hk_index_daily_sina 返回空: %s", ak_symbol)
+            return None
+
+        df = df.copy()
+
+        # Filter by date range
+        if "date" in df.columns:
+            df["date"] = pd.to_datetime(df["date"])
+            start_dt = pd.to_datetime(start_date)
+            end_dt = pd.to_datetime(end_date)
+            df = df[(df["date"] >= start_dt) & (df["date"] <= end_dt)]
+        elif "datetime" in df.columns:
+            df["date"] = pd.to_datetime(df["datetime"])
+            start_dt = pd.to_datetime(start_date)
+            end_dt = pd.to_datetime(end_date)
+            df = df[(df["date"] >= start_dt) & (df["date"] <= end_dt)]
+
+        if df.empty:
+            logger.warning("[ETF成交量] AkShare港股指数日期过滤后为空: %s", ak_symbol)
+            return None
+
+        # Normalize columns
+        col_map = {}
+        for c in df.columns:
+            cl = c.lower().strip()
+            if cl in ("open",):
+                col_map[c] = "open"
+            elif cl in ("high",):
+                col_map[c] = "high"
+            elif cl in ("low",):
+                col_map[c] = "low"
+            elif cl in ("close",):
+                col_map[c] = "close"
+            elif cl in ("volume", "成交量"):
+                col_map[c] = "volume"
+            elif cl in ("amount", "成交额"):
+                col_map[c] = "amount"
+
+        df = df.rename(columns=col_map)
+
+        if "volume" in df.columns:
+            df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
+
+        df["code"] = index_code
+
+        keep = [c for c in (["code"] + list(STANDARD_COLUMNS)) if c in df.columns]
+        df = df[keep]
+        df = df.sort_values("date", ascending=True).reset_index(drop=True)
+
+        logger.info("[ETF成交量] AkShare港股指数日线获取成功: %s, rows=%d", index_code, len(df))
+        return df
+
 
 if __name__ == "__main__":
     # 测试代码

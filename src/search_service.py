@@ -6,7 +6,7 @@ A股自选股智能分析系统 - 搜索服务模块
 
 职责：
 1. 提供统一的新闻搜索接口
-2. 支持 Bocha、Tavily、Brave、SerpAPI、SearXNG 多种搜索引擎
+2. 支持 Bocha、Tavily、Brave、SerpAPI、SearXNG、QwenSearch 多种搜索引擎
 3. 多 Key 负载均衡和故障转移
 4. 搜索结果缓存和格式化
 """
@@ -2082,6 +2082,239 @@ class SearXNGSearchProvider(BaseSearchProvider):
         )
 
 
+class QwenSearchProvider(BaseSearchProvider):
+    """
+    Qwen3.6-plus Web Search via Alibaba Cloud Bailian Responses API.
+
+    Uses the Responses API (web_search + web_extractor tools) to perform
+    real-time web search and content extraction. Returns structured search
+    results with titles, snippets, and source URLs.
+
+    Features:
+    - Real-time web search powered by Alibaba Cloud Bailian
+    - Automatic content extraction from web pages
+    - Relevance prioritized results with Chinese content preference
+    - Multi-step reasoning for complex queries
+
+    Config: QWEN_SEARCH_API_KEY, QWEN_SEARCH_BASE_URL, QWEN_SEARCH_MODEL
+    Default OFF when QWEN_SEARCH_API_KEY is not set.
+    """
+
+    def __init__(self, api_key: str, base_url: str, model: str):
+        super().__init__([api_key], "QwenSearch")
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._search_timeout = 90
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        import json
+
+        url = f"{self._base_url}/responses"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        today = date.today()
+        from_date = today - timedelta(days=days)
+        prompt = (
+            f"请搜索{from_date.strftime('%Y年%m月%d日')}至{today.strftime('%Y年%m月%d日')}期间的以下内容，"
+            f"列出最相关的{min(max_results, 10)}条新闻标题、摘要和来源链接：\n{query}"
+        )
+        payload = {
+            "model": self._model,
+            "input": prompt,
+            "tools": [
+                {"type": "web_search"},
+                {"type": "web_extractor"},
+            ],
+        }
+        start = time.time()
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=self._search_timeout)
+        except Exception as e:
+            elapsed = time.time() - start
+            logger.warning("[QwenSearch] 请求失败: %s (%.1fs)", e, elapsed)
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self._name,
+                success=False,
+                error_message=f"请求失败: {e}",
+                search_time=elapsed,
+            )
+        elapsed = time.time() - start
+        if response.status_code != 200:
+            error_msg = f"HTTP {response.status_code}"
+            try:
+                err_data = response.json()
+                error_msg = f"HTTP {response.status_code}: {err_data.get('error', {}).get('message', response.text[:200])}"
+            except Exception:
+                error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
+            logger.warning("[QwenSearch] 搜索失败: %s (%.1fs)", error_msg, elapsed)
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self._name,
+                success=False,
+                error_message=error_msg,
+                search_time=elapsed,
+            )
+        try:
+            data = response.json()
+        except Exception as e:
+            logger.error("[QwenSearch] JSON 解析失败: %s", e)
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self._name,
+                success=False,
+                error_message=f"JSON 解析失败: {e}",
+                search_time=elapsed,
+            )
+        source_urls = []
+        for item in data.get("output", []):
+            if item.get("type") == "web_search_call":
+                for s in item.get("action", {}).get("sources", []):
+                    u = s.get("url", "")
+                    if u:
+                        source_urls.append(u)
+
+        message_text = ""
+        for item in data.get("output", []):
+            if item.get("type") == "message":
+                for c in item.get("content", []):
+                    if c.get("type") == "output_text":
+                        message_text += c.get("text", "")
+
+        results = self._parse_qwen_response(query, message_text, source_urls)
+        results = results[:max_results]
+        logger.info("[QwenSearch] 搜索 '%s' 返回 %d 条结果 (%.1fs)", query, len(results), elapsed)
+        return SearchResponse(
+            query=query,
+            results=results,
+            provider=self._name,
+            success=True,
+            search_time=elapsed,
+        )
+
+    @staticmethod
+    def _parse_qwen_response(query: str, message_text: str, source_urls: List[str]) -> list:
+        parsed = QwenSearchProvider._parse_markdown_results(message_text)
+        if parsed:
+            seen = set()
+            results = []
+            url_to_parsed = {r["url"]: r for r in parsed if r.get("url")}
+            for url in source_urls:
+                if url in url_to_parsed and url not in seen:
+                    seen.add(url)
+                    p = url_to_parsed[url]
+                    results.append(SearchResult(
+                        title=p.get("title", ""),
+                        snippet=p.get("snippet", ""),
+                        url=url,
+                        source="QwenSearch",
+                        published_date=p.get("published_date"),
+                    ))
+            for p in parsed:
+                u = p.get("url", "")
+                if u and u not in seen:
+                    seen.add(u)
+                    results.append(SearchResult(
+                        title=p.get("title", ""),
+                        snippet=p.get("snippet", ""),
+                        url=u,
+                        source="QwenSearch",
+                        published_date=p.get("published_date"),
+                    ))
+            return results
+
+        if source_urls:
+            return [SearchResult(title="", snippet="", url=u, source="QwenSearch", published_date=None) for u in source_urls]
+        if message_text:
+            return [SearchResult(title=query, snippet=message_text[:500], url="", source="QwenSearch", published_date=None)]
+        return []
+
+    @staticmethod
+    def _parse_markdown_results(text: str) -> list:
+        if not text:
+            return []
+        results = []
+        md_link_re = re.compile(r'\[([^\]]*)\]\((https?://[^)]+)\)')
+        section_delim_re = re.compile(r'\n---\s*\n')
+        title_re = re.compile(r'\*{0,2}(?:📰\s*)?(?:标题|Title)[：:]\s*\*{0,2}\s*(.*)', re.IGNORECASE)
+        snippet_re = re.compile(r'\*{0,2}(?:📝\s*)?(?:摘要|Summary|Abstract)\*{0,2}[：:]\s*(.*?)(?=\n\s*\n|\n\s*\*{0,2}[🔗📝📰📌💡🔹❗⚠]|$)', re.DOTALL | re.IGNORECASE)
+        heading_title_re = re.compile(r'(?:#{1,4}\s+)?(?:\S?\s*)?(?:新闻|News)?[一二三四五六七八九十\d]+[：:]\s*(.*)')
+        url_date_re = re.compile(r'/(\d{4})[/-](\d{2})[/-](\d{2})')
+        snippet_date_re = re.compile(r'(?:((?:20\d{2})\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日?)|((?:20\d{2})[/-]\d{1,2}[/-]\d{1,2})|(\d{1,2}\s*月\s*\d{1,2}\s*日))')
+
+        blocks = section_delim_re.split(text)
+        if len(blocks) < 3:
+            blocks = re.split(r'\n(?=##\s)', text)
+        for block in blocks:
+            block = block.strip()
+            if not block:
+                continue
+            title = ""
+            snippet = ""
+            url = ""
+            published_date = None
+            m = title_re.search(block)
+            if m:
+                title = re.sub(r'\*{1,2}', '', m.group(1).strip())[:200]
+            if not title:
+                hm = heading_title_re.search(block)
+                if hm:
+                    title = re.sub(r'\*{1,2}', '', hm.group(1).strip())[:200]
+            if not title:
+                first_line = block.split('\n')[0].strip()
+                first_line = re.sub(r'^[#*\s]+', '', first_line)
+                first_line = re.sub(r'\*{1,2}', '', first_line)
+                first_line = re.sub(r'^[📰📝🔗📌🔹💡⚡📈📉💰🔔✅🟢🔴]\s*', '', first_line)
+                if 5 < len(first_line) < 200:
+                    title = first_line
+            sm = snippet_re.search(block)
+            if sm:
+                snippet = re.sub(r'\*{1,2}', '', sm.group(1).strip())[:500]
+            links = md_link_re.findall(block)
+            for lnk_lbl, lnk_url in links:
+                if '来源' in lnk_lbl or 'sina' in lnk_url or 'stcn' in lnk_url or 'cs' in lnk_url or len(links) <= 2:
+                    url = lnk_url
+                    if not title and lnk_lbl:
+                        title = lnk_lbl[:200]
+                    break
+            if not url and links:
+                url = links[0][1]
+                if not title and links[0][0]:
+                    title = links[0][0][:200]
+            date_text = block if not snippet else snippet
+            udm = url_date_re.search(url or "")
+            if udm:
+                try:
+                    published_date = date(int(udm.group(1)), int(udm.group(2)), int(udm.group(3))).isoformat()
+                except ValueError:
+                    pass
+            if not published_date:
+                sdm = snippet_date_re.search(date_text)
+                if sdm:
+                    ds = sdm.group(1) or sdm.group(2) or sdm.group(3)
+                    ds = ds.strip()
+                    ds = re.sub(r'[年/]', '-', re.sub(r'[月]', '-', ds))
+                    ds = re.sub(r'日', '', ds)
+                    ds = re.sub(r'[/-]\s*', lambda m: '-', ds)
+                    if not ds.startswith('20'):
+                        ds = f"{date.today().year}-{ds}"
+                    try:
+                        parsed = datetime.strptime(ds, "%Y-%m-%d").date()
+                        published_date = parsed.isoformat()
+                    except (ValueError, TypeError):
+                        pass
+            if title or snippet or url:
+                if not url and not snippet:
+                    continue
+                results.append({"title": title, "snippet": snippet, "url": url, "published_date": published_date})
+        return results
+
+
 class SearchService:
     """
     搜索服务
@@ -2129,6 +2362,9 @@ class SearchService:
         searxng_public_instances_enabled: bool = True,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
+        qwen_search_api_key: Optional[str] = None,
+        qwen_search_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        qwen_search_model: str = "qwen3.6-plus",
     ):
         """
         初始化搜索服务
@@ -2205,6 +2441,15 @@ class SearchService:
         if anspire_keys:
             self._providers.insert(0, AnspireSearchProvider(anspire_keys))
             logger.info(f"已配置 Anspire Search 搜索，共 {len(anspire_keys)} 个 API Key")
+        
+        # 8. Qwen Web Search（通义千问联网搜索，阿里云百炼 Responses API）
+        if qwen_search_api_key:
+            self._providers.insert(0, QwenSearchProvider(
+                api_key=qwen_search_api_key,
+                base_url=qwen_search_base_url,
+                model=qwen_search_model,
+            ))
+            logger.info("已配置 Qwen Web Search 搜索，model=%s", qwen_search_model)
             
         if not self._providers:
             logger.warning("未配置任何搜索能力，新闻搜索功能将不可用")
@@ -2341,6 +2586,8 @@ class SearchService:
     _A_ETF_PREFIXES = ('51', '52', '56', '58', '15', '16', '18')
     _ETF_NAME_KEYWORDS = ('ETF', 'FUND', 'TRUST', 'INDEX', 'TRACKER', 'UNIT')  # US/HK ETF name hints
 
+    _ETF_INDEX_NAMES = {}
+
     @staticmethod
     def is_index_or_etf(stock_code: str, stock_name: str) -> bool:
         """
@@ -2361,6 +2608,42 @@ class SearchService:
             name_upper = (stock_name or '').upper()
             return any(kw in name_upper for kw in SearchService._ETF_NAME_KEYWORDS)
         return False
+
+    @staticmethod
+    def resolve_etf_index_name(stock_code: str, stock_name: str, fallback_index_name: Optional[str] = None) -> Optional[str]:
+        """Resolve the underlying index name for an ETF.
+
+        Priority:
+        1. Caller-supplied index_name from pipeline (etf_valuation)
+        2. US_INDEX_MAPPING for global indices
+        3. Derive from ETF name by stripping ETF/Fund/联接 suffixes
+        """
+        code = (stock_code or '').strip().split('.')[0]
+        if not code:
+            return fallback_index_name
+        if fallback_index_name and fallback_index_name != '?':
+            return fallback_index_name
+        from data_provider.us_index_mapping import US_INDEX_MAPPING
+        for key in (code, code.upper()):
+            if key in US_INDEX_MAPPING:
+                return US_INDEX_MAPPING[key][1]
+        name = (stock_name or '').strip()
+        if name and not SearchService.is_index_or_etf(code, name):
+            return None
+        if name:
+            fund_companies = (
+                r'(浦银安盛|华泰柏瑞|景顺长城|交银施罗德|民生加银|前海开源|工银瑞信|'
+                r'汇添富|易方达|嘉实|南方|华安|国泰|天弘|招商|兴全|富国|银华|大成|'
+                r'万家|鹏华|中欧|平安|诺安|海富通|国寿|融通|长信|泓德|东方|东海|泰康|'
+                r'广发|华夏|博时|浦银|工银)'
+            )
+            name = re.sub(r'\s*(ETF|etf|Etf)\s*(联接)?\s*', ' ', name).strip()
+            name = re.sub(f'^{fund_companies}', '', name).strip()
+            name = re.sub(f'{fund_companies}$', '', name).strip()
+            name = re.sub(r'(指数|基金)\s*$', '', name).strip()
+            if name and len(name) >= 2:
+                return f"{name}指数" if not name.endswith('指数') else name
+        return None
 
     @property
     def is_available(self) -> bool:
@@ -2717,7 +3000,8 @@ class SearchService:
         stock_code: str,
         stock_name: str,
         max_results: int = 5,
-        focus_keywords: Optional[List[str]] = None
+        focus_keywords: Optional[List[str]] = None,
+        index_name: Optional[str] = None,
     ) -> SearchResponse:
         """
         搜索股票相关新闻
@@ -2727,6 +3011,7 @@ class SearchService:
             stock_name: 股票名称
             max_results: 最大返回结果数
             focus_keywords: 重点关注的关键词列表
+            index_name: ETF 对应指数名称，传入后ETF搜索会同时搜索指数信息
             
         Returns:
             SearchResponse 对象
@@ -2743,17 +3028,22 @@ class SearchService:
 
         # 构建搜索查询（优化搜索效果）
         is_foreign = self._is_foreign_stock(stock_code)
+        is_etf = self.is_index_or_etf(stock_code, stock_name)
+        idx_name = index_name
+        if is_etf and not idx_name:
+            idx_name = self.resolve_etf_index_name(stock_code, stock_name)
+        idx_q = f" {idx_name}" if idx_name else ""
         if focus_keywords:
             # 如果提供了关键词，直接使用关键词作为查询
             query = " ".join(focus_keywords)
         elif prefer_chinese:
-            query = f"{stock_name} {stock_code} 股票 最新消息"
+            query = f"{stock_name}{idx_q} {stock_code} 股票 最新消息"
         elif is_foreign:
             # 港股/美股使用英文搜索关键词
-            query = f"{stock_name} {stock_code} stock latest news"
+            query = f"{stock_name}{idx_q} {stock_code} stock latest news"
         else:
             # 默认主查询：股票名称 + 核心关键词
-            query = f"{stock_name} {stock_code} 股票 最新消息"
+            query = f"{stock_name}{idx_q} {stock_code} 股票 最新消息"
 
         logger.info(
             (
@@ -2957,7 +3247,8 @@ class SearchService:
         self,
         stock_code: str,
         stock_name: str,
-        max_searches: int = 3
+        max_searches: int = 3,
+        index_name: Optional[str] = None,
     ) -> Dict[str, SearchResponse]:
         """
         多维度情报搜索（同时使用多个引擎、多个维度）
@@ -2971,6 +3262,9 @@ class SearchService:
             stock_code: 股票代码
             stock_name: 股票名称
             max_searches: 最大搜索次数
+            index_name: ETF 对应指数名称（如 '沪深300指数'），传入后 ETF 搜索会同时搜索指数信息
+            stock_name: 股票名称
+            max_searches: 最大搜索次数
             
         Returns:
             {维度名称: SearchResponse} 字典
@@ -2980,19 +3274,25 @@ class SearchService:
 
         is_foreign = self._is_foreign_stock(stock_code)
         is_index_etf = self.is_index_or_etf(stock_code, stock_name)
+        resolved_index_name = (
+            self.resolve_etf_index_name(stock_code, stock_name, fallback_index_name=index_name)
+            if is_index_etf else None
+        )
 
         if is_foreign:
+            idx_q = f" {resolved_index_name}" if resolved_index_name else ""
+            idx_q_en = f" {resolved_index_name}" if resolved_index_name else ""
             search_dimensions = [
                 {
                     'name': 'latest_news',
-                    'query': f"{stock_name} {stock_code} latest news events",
+                    'query': f"{stock_name}{idx_q_en} {stock_code} latest news events",
                     'desc': '最新消息',
                     'tavily_topic': 'news',
                     'strict_freshness': True,
                 },
                 {
                     'name': 'market_analysis',
-                    'query': f"{stock_name} analyst rating target price report",
+                    'query': f"{stock_name}{idx_q_en} analyst rating target price report",
                     'desc': '机构分析',
                     'tavily_topic': None,
                     'strict_freshness': False,
@@ -3000,7 +3300,7 @@ class SearchService:
                 {
                     'name': 'risk_check',
                     'query': (
-                        f"{stock_name} {stock_code} index performance outlook tracking error"
+                        f"{stock_name}{idx_q_en} {stock_code} index performance outlook tracking error"
                         if is_index_etf else f"{stock_name} risk insider selling lawsuit litigation"
                     ),
                     'desc': '风险排查',
@@ -3010,7 +3310,7 @@ class SearchService:
                 {
                     'name': 'earnings',
                     'query': (
-                        f"{stock_name} {stock_code} index performance composition outlook"
+                        f"{stock_name}{idx_q_en} {stock_code} index performance composition outlook"
                         if is_index_etf else f"{stock_name} earnings revenue profit growth forecast"
                     ),
                     'desc': '业绩预期',
@@ -3020,7 +3320,7 @@ class SearchService:
                 {
                     'name': 'industry',
                     'query': (
-                        f"{stock_name} {stock_code} index sector allocation holdings"
+                        f"{stock_name}{idx_q_en} {stock_code} index sector allocation holdings"
                         if is_index_etf else f"{stock_name} industry competitors market share outlook"
                     ),
                     'desc': '行业分析',
@@ -3028,18 +3328,27 @@ class SearchService:
                     'strict_freshness': False,
                 },
             ]
+            if is_index_etf and resolved_index_name:
+                search_dimensions.append({
+                    'name': 'index_news',
+                    'query': f"{resolved_index_name} index news outlook sector allocation",
+                    'desc': '指数动态',
+                    'tavily_topic': 'news',
+                    'strict_freshness': True,
+                })
         else:
+            idx_q = f" {resolved_index_name}" if resolved_index_name else ""
             search_dimensions = [
                 {
                     'name': 'latest_news',
-                    'query': f"{stock_name} {stock_code} 最新 新闻 重大 事件",
+                    'query': f"{stock_name}{idx_q} {stock_code} 最新 新闻 重大 事件",
                     'desc': '最新消息',
                     'tavily_topic': 'news',
                     'strict_freshness': True,
                 },
                 {
                     'name': 'market_analysis',
-                    'query': f"{stock_name} 研报 目标价 评级 深度分析",
+                    'query': f"{stock_name}{idx_q} 研报 目标价 评级 深度分析",
                     'desc': '机构分析',
                     'tavily_topic': None,
                     'strict_freshness': False,
@@ -3047,7 +3356,7 @@ class SearchService:
                 {
                     'name': 'risk_check',
                     'query': (
-                        f"{stock_name} 指数走势 跟踪误差 净值 表现"
+                        f"{stock_name}{idx_q} 指数走势 跟踪误差 净值 表现"
                         if is_index_etf else f"{stock_name} 减持 处罚 违规 诉讼 利空 风险"
                     ),
                     'desc': '风险排查',
@@ -3057,7 +3366,7 @@ class SearchService:
                 {
                     'name': 'announcements',
                     'query': (
-                        f"{stock_name} {stock_code} 公告 指数调整 成分变化"
+                        f"{stock_name}{idx_q} {stock_code} 公告 指数调整 成分变化"
                         if is_index_etf else f"{stock_name} {stock_code} 公司公告 重要公告 上交所 深交所 cninfo"
                     ),
                     'desc': '公司公告',
@@ -3067,7 +3376,7 @@ class SearchService:
                 {
                     'name': 'earnings',
                     'query': (
-                        f"{stock_name} 指数成分 净值 跟踪表现"
+                        f"{stock_name}{idx_q} 指数成分 净值 跟踪表现"
                         if is_index_etf else f"{stock_name} 业绩预告 财报 营收 净利润 同比增长"
                     ),
                     'desc': '业绩预期',
@@ -3077,7 +3386,7 @@ class SearchService:
                 {
                     'name': 'industry',
                     'query': (
-                        f"{stock_name} 指数成分股 行业配置 权重"
+                        f"{stock_name}{idx_q} 指数成分股 行业配置 权重"
                         if is_index_etf else f"{stock_name} 所在行业 竞争对手 市场份额 行业前景"
                     ),
                     'desc': '行业分析',
@@ -3085,6 +3394,14 @@ class SearchService:
                     'strict_freshness': False,
                 },
             ]
+            if is_index_etf and resolved_index_name:
+                search_dimensions.append({
+                    'name': 'index_news',
+                    'query': f"{resolved_index_name} 指数走势 成分股 行业权重 最新消息",
+                    'desc': '指数动态',
+                    'tavily_topic': 'news',
+                    'strict_freshness': True,
+                })
         
         search_days = self._effective_news_window_days()
         target_per_dimension = 3
@@ -3092,11 +3409,12 @@ class SearchService:
 
         logger.info(
             (
-                "开始多维度情报搜索: %s(%s), 时间范围: 近%s天 "
+                "开始多维度情报搜索: %s(%s)%s, 时间范围: 近%s天 "
                 "(profile=%s, NEWS_MAX_AGE_DAYS=%s), 目标条数=%s, provider请求条数=%s"
             ),
             stock_name,
             stock_code,
+            f" [指数={resolved_index_name}]" if resolved_index_name else "",
             search_days,
             self.news_strategy_profile,
             self.news_max_age_days,
@@ -3446,6 +3764,9 @@ def get_search_service() -> SearchService:
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
+                    qwen_search_api_key=config.qwen_search_api_key,
+                    qwen_search_base_url=config.qwen_search_base_url,
+                    qwen_search_model=config.qwen_search_model,
                 )
     
     return _search_service

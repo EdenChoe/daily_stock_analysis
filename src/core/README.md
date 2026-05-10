@@ -41,10 +41,11 @@ extract_signals(df, context=None) -> List[SignalResult]
 
 - **fundamental_context 注入遗漏**：修改 `_build_context()` 或 `initial_context` 传递逻辑时，必须确保 `fundamental_context` 被包含在复制循环中——2026-05-07 曾因此导致 Agent 模式报告缺失 ETF 估值数据
 - **策略中性带参数影响回测**：±2% 的中性带阈值直接影响买入/卖出信号的触发条件，修改此参数会使历史回测结果不可比
-- **pipeline.py 中 Agent 结果转换**：`_agent_result_to_analysis_result()` 必须显式传入 `fundamental_context` 构建 `market_snapshot`，遗漏会导致报告缺失估值板块
+- **分析失败追踪**：`analyze_stock` / `process_single_stock` 不再对异常和 volume_unreliable 返回 `None`，改为返回 `AnalysisResult(success=False, error_message=...)`。`run()` 收集失败项到 `failed_items`，追加到通知报告末尾，确保用户知晓哪些标的未完成分析及原因
 
 ## Changelog
 
+- 2026-05-10 — pipeline.py: 成交量不可靠时 `analyze_stock` 不再返回 `None`，改为返回 `AnalysisResult(success=False)` 携带失败原因；`run()` 新增 `failed_items` 收集，在通知报告中追加「分析失败标的」段落列出失败代码、名称、原因
 - 2026-05-09 — pipeline.py: `_agent_result_to_analysis_result()` 新增 `result.risk_warning` 字段传播，Agent 模式报告不再丢失风控覆盖警告
 - 2026-05-08 — pipeline.py `_agent_result_to_analysis_result` 新增 `fundamental_context` 参数，构建 `market_snapshot` 供 Agent 模式报告使用
 - 2026-05-07 — pipeline.py: ETF 估值超时 30s → 90s，新增 --rebuild-cache 参数支持全量缓存重建

@@ -253,7 +253,17 @@ class BaseFetcher(ABC):
     
     name: str = "BaseFetcher"
     priority: int = 99  # 优先级数字越小越优先
-    
+
+    def is_available(self) -> bool:
+        """
+        检查数据源是否可用。
+
+        Returns:
+            True 表示可用，False 表示不可用。
+            默认返回 True；子类（如 TushareFetcher）可根据 Token 状态覆写。
+        """
+        return True
+
     @abstractmethod
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         """
@@ -1042,7 +1052,14 @@ class DataFetcherManager:
         """
         Replace ETF's own volume/amount with underlying index data.
 
-        Fail-open: returns original df unchanged on any error.
+        Fallback order:
+        1. Tushare index_daily
+        2. AkShare index daily (A-share via stock_zh_index_daily, HK via stock_hk_index_daily_sina)
+        3. YFinance index daily (global indices: NDX, SPX, N225, etc.)
+        4. If all fail: mark volume as unreliable (volume_unreliable=True on DataFrame attrs)
+
+        When volume_unreliable is set, callers should skip volume-based analysis
+        rather than producing misleading results with ETF's own (unreliable) volume.
         """
         if not _is_etf_code(code):
             return df
@@ -1063,7 +1080,8 @@ class DataFetcherManager:
                     "[ETF成交量] %s(%s) 无可用的 Tushare 数据源",
                     stock_name, code,
                 )
-                return df
+                # Tushare 不可用，尝试 AkShare fallback
+                return self._enrich_etf_volume_with_akshare(df, code, stock_name)
 
             resolved = tushare_fetcher.resolve_etf_index(code)
             if resolved is None:
@@ -1078,48 +1096,160 @@ class DataFetcherManager:
             start_date = dates.min().strftime('%Y-%m-%d')
             end_date = dates.max().strftime('%Y-%m-%d')
 
+            # Step 1: Try Tushare
             index_df = tushare_fetcher.get_index_daily_data(
                 index_code=index_code,
                 start_date=start_date,
                 end_date=end_date,
             )
 
+            # Step 2: Try AkShare fallback if Tushare returned empty
             if index_df is None or index_df.empty:
-                logger.warning(f"[ETF成交量] index_daily 返回空: {index_code}, 将使用 ETF 自身成交量（可靠性较低）")
+                logger.info(
+                    "[ETF成交量] Tushare index_daily 返回空: %s，尝试 AkShare fallback",
+                    index_code,
+                )
+                index_df = self._enrich_etf_volume_get_akshare(
+                    index_code, start_date, end_date, stock_name, code,
+                )
+
+            # Step 3: Try YFinance fallback for global indices if AkShare also failed
+            if index_df is None or index_df.empty:
+                logger.info(
+                    "[ETF成交量] Tushare + AkShare 均返回空: %s，尝试 YFinance fallback",
+                    index_code,
+                )
+                index_df = self._enrich_etf_volume_get_yfinance(
+                    index_code, start_date, end_date, stock_name, code,
+                )
+
+            if index_df is None or index_df.empty:
+                logger.warning(
+                    "[ETF成交量] %s(%s) Tushare + AkShare + YFinance 均无法获取标的指数 %s 的成交量，"
+                    "ETF 自身成交量不可靠，将标记为 volume_unreliable",
+                    stock_name, code, index_code,
+                )
+                df = df.copy()
+                df.attrs['volume_unreliable'] = True
+                df.attrs['volume_unreliable_reason'] = (
+                    f"Tushare + AkShare + YFinance 均无法获取标的指数 {index_code} 的交易量数据"
+                )
                 return df
 
-            index_df['_dk'] = index_df['date'].dt.strftime('%Y-%m-%d')
-            vol_lookup = dict(zip(index_df['_dk'], index_df['volume']))
-            amt_lookup = {}
-            if 'amount' in index_df.columns:
-                amt_lookup = dict(zip(index_df['_dk'], index_df['amount']))
-
-            df = df.copy()
-            df['_dk'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-
-            replaced = 0
-            for idx in df.index:
-                dk = df.at[idx, '_dk']
-                if dk in vol_lookup:
-                    df.at[idx, 'volume'] = vol_lookup[dk]
-                    if dk in amt_lookup:
-                        df.at[idx, 'amount'] = amt_lookup[dk]
-                    replaced += 1
-
-            df = df.drop(columns=['_dk'])
-
-            logger.info(
-                "[ETF成交量] %s(%s) 成交量替换完成: %d/%d 条使用标的指数 %s 数据",
-                stock_name, code, replaced, len(df), index_name,
-            )
-            return df
+            # Replace volume/amount from index data
+            return self._apply_index_volume(df, index_df, code, stock_name, index_name)
 
         except Exception as e:
             logger.warning(
                 "[ETF成交量] %s(%s) 成交量增强失败: %s",
                 stock_name, code, e,
             )
+            df = df.copy()
+            df.attrs['volume_unreliable'] = True
+            df.attrs['volume_unreliable_reason'] = f"成交量增强异常: {e}"
             return df
+
+    def _enrich_etf_volume_get_akshare(
+        self, index_code: str, start_date: str, end_date: str,
+        stock_name: str, code: str,
+    ) -> Optional[pd.DataFrame]:
+        """Try to get index daily data from AkShare."""
+        for fetcher in self._fetchers:
+            if hasattr(fetcher, 'get_index_daily_data') and fetcher.is_available():
+                try:
+                    ak_df = fetcher.get_index_daily_data(
+                        index_code=index_code,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                    if ak_df is not None and not ak_df.empty:
+                        logger.info(
+                            "[ETF成交量] AkShare fallback 成功: %s, rows=%d",
+                            index_code, len(ak_df),
+                        )
+                        return ak_df
+                except Exception as e:
+                    logger.debug("[ETF成交量] AkShare fallback 异常: %s", e)
+                    continue
+        logger.info("[ETF成交量] AkShare fallback 无可用数据源或全部失败: %s", index_code)
+        return None
+
+    def _enrich_etf_volume_get_yfinance(
+        self, index_code: str, start_date: str, end_date: str,
+        stock_name: str, code: str,
+    ) -> Optional[pd.DataFrame]:
+        """Try to get global index daily data from YFinance (third fallback)."""
+        for fetcher in self._fetchers:
+            if hasattr(fetcher, 'get_index_daily_data') and fetcher.name == "YfinanceFetcher" and fetcher.is_available():
+                try:
+                    yf_df = fetcher.get_index_daily_data(
+                        index_code=index_code,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                    if yf_df is not None and not yf_df.empty:
+                        logger.info(
+                            "[ETF成交量] YFinance fallback 成功: %s, rows=%d",
+                            index_code, len(yf_df),
+                        )
+                        return yf_df
+                except Exception as e:
+                    logger.debug("[ETF成交量] YFinance fallback 异常: %s", e)
+                    continue
+        logger.debug("[ETF成交量] YFinance fallback 无可用数据源或全部失败: %s", index_code)
+        return None
+
+    def _enrich_etf_volume_with_akshare(
+        self, df: pd.DataFrame, code: str, stock_name: str,
+    ) -> pd.DataFrame:
+        """Fallback when Tushare is completely unavailable: try AkShare only."""
+        result = self._enrich_etf_volume_get_akshare(
+            # Without Tushare resolve_etf_index, we can't determine index_code
+            # Mark as unreliable
+            index_code="", start_date="", end_date="",
+            stock_name=stock_name, code=code,
+        )
+        # Can't resolve ETF→index without Tushare, mark as unreliable
+        logger.warning(
+            "[ETF成交量] %s(%s) Tushare 不可用，无法解析 ETF→指数映射，"
+            "将标记为 volume_unreliable",
+            stock_name, code,
+        )
+        df = df.copy()
+        df.attrs['volume_unreliable'] = True
+        df.attrs['volume_unreliable_reason'] = "Tushare 不可用，无法解析 ETF→指数映射"
+        return df
+
+    def _apply_index_volume(
+        self, df: pd.DataFrame, index_df: pd.DataFrame,
+        code: str, stock_name: str, index_name: str,
+    ) -> pd.DataFrame:
+        """Apply index volume data to ETF DataFrame."""
+        index_df['_dk'] = index_df['date'].dt.strftime('%Y-%m-%d')
+        vol_lookup = dict(zip(index_df['_dk'], index_df['volume']))
+        amt_lookup = {}
+        if 'amount' in index_df.columns:
+            amt_lookup = dict(zip(index_df['_dk'], index_df['amount']))
+
+        df = df.copy()
+        df['_dk'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+
+        replaced = 0
+        for idx in df.index:
+            dk = df.at[idx, '_dk']
+            if dk in vol_lookup:
+                df.at[idx, 'volume'] = vol_lookup[dk]
+                if dk in amt_lookup:
+                    df.at[idx, 'amount'] = amt_lookup[dk]
+                replaced += 1
+
+        df = df.drop(columns=['_dk'])
+
+        logger.info(
+            "[ETF成交量] %s(%s) 成交量替换完成: %d/%d 条使用标的指数 %s 数据",
+            stock_name, code, replaced, len(df), index_name,
+        )
+        return df
 
     @property
     def available_fetchers(self) -> List[str]:

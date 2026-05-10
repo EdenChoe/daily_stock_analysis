@@ -75,7 +75,13 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
 
-    response = service.search_stock_news(stock_code, stock_name, max_results=5)
+    index_name = (
+        service.resolve_etf_index_name(stock_code, stock_name)
+        if service.is_index_or_etf(stock_code, stock_name)
+        else None
+    )
+
+    response = service.search_stock_news(stock_code, stock_name, max_results=5, index_name=index_name)
 
     if not response.success:
         return {
@@ -142,10 +148,17 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     if not service.is_available:
         return {"error": "No search engine available (no API keys configured)"}
 
+    index_name = (
+        service.resolve_etf_index_name(stock_code, stock_name)
+        if service.is_index_or_etf(stock_code, stock_name)
+        else None
+    )
+
     intel_results = service.search_comprehensive_intel(
         stock_code=stock_code,
         stock_name=stock_name,
         max_searches=6,
+        index_name=index_name,
     )
 
     if not intel_results:
