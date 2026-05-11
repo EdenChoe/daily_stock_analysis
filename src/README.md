@@ -48,3 +48,5 @@
 - 2026-05-04 — 新增 ETF 估值分位策略（etf_valuation），扩展 SignalExtractor 接口支持 fundamental_context
 - 2026-04-30 — P0 ETF/指数估值分析集成，新增 EtfValuationService
 - 2026-04-29 — 初始提交，日股分析系统上线
+- 2026-05-11 — search_service.py: 新增 `search_enabled` 开关和 `search_provider_priority` 配置；搜索引擎初始化从硬编码 insert(0) 改为统一排序，默认优先级 Anspire > Tavily > QwenSearch > Bocha > Brave > SerpAPI > MiniMax > SearXNG
+- 2026-05-11 — config.py: 新增 `search_enabled`（默认 true）和 `search_provider_priority`（默认 Anspire,Tavily,QwenSearch,...）配置项；`has_search_capability_enabled()` 现在检查 `search_enabled`

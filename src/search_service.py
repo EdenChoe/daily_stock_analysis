@@ -2350,6 +2350,8 @@ class SearchService:
     _CHINESE_TEXT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
     _US_STOCK_RE = re.compile(r"^[A-Za-z]{1,5}(\.[A-Za-z])?$")
 
+    DEFAULT_PROVIDER_PRIORITY = ["Anspire", "Tavily", "QwenSearch", "Bocha", "Brave", "SerpAPI", "MiniMax", "SearXNG"]
+
     def __init__(
         self,
         bocha_keys: Optional[List[str]] = None,
@@ -2365,6 +2367,8 @@ class SearchService:
         qwen_search_api_key: Optional[str] = None,
         qwen_search_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1",
         qwen_search_model: str = "qwen3.6-plus",
+        search_enabled: bool = True,
+        search_provider_priority: Optional[str] = None,
     ):
         """
         初始化搜索服务
@@ -2380,7 +2384,11 @@ class SearchService:
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
+            search_enabled: 是否启用新闻搜索（False 时跳过所有搜索初始化）
+            search_provider_priority: 搜索引擎优先级（逗号分隔，从高到低），
+                如 "Anspire,Tavily,QwenSearch,Bocha"；未列出的引擎按默认顺序排在最后
         """
+        self._search_enabled = search_enabled
         self._providers: List[BaseSearchProvider] = []
         self.news_max_age_days = max(1, news_max_age_days)
         raw_profile = (news_strategy_profile or "short").strip().lower()
@@ -2399,58 +2407,74 @@ class SearchService:
             NEWS_STRATEGY_WINDOWS["short"],
         )
 
-        # 初始化搜索引擎（按优先级排序）
-        # 1. Bocha 优先（中文搜索优化，AI摘要）
+        if not search_enabled:
+            logger.info("新闻搜索已通过 SEARCH_ENABLED=false 关闭，跳过所有搜索引擎初始化")
+            return
+
+        # 构建所有可用的 provider 实例（暂不排序）
+        unsorted_providers: List[BaseSearchProvider] = []
+
         if bocha_keys:
-            self._providers.append(BochaSearchProvider(bocha_keys))
+            unsorted_providers.append(BochaSearchProvider(bocha_keys))
             logger.info(f"已配置 Bocha 搜索，共 {len(bocha_keys)} 个 API Key")
 
-        # 2. Tavily（免费额度更多，每月 1000 次）
         if tavily_keys:
-            self._providers.append(TavilySearchProvider(tavily_keys))
+            unsorted_providers.append(TavilySearchProvider(tavily_keys))
             logger.info(f"已配置 Tavily 搜索，共 {len(tavily_keys)} 个 API Key")
 
-        # 3. Brave Search（隐私优先，全球覆盖）
         if brave_keys:
-            self._providers.append(BraveSearchProvider(brave_keys))
+            unsorted_providers.append(BraveSearchProvider(brave_keys))
             logger.info(f"已配置 Brave 搜索，共 {len(brave_keys)} 个 API Key")
 
-        # 4. SerpAPI 作为备选（每月 100 次）
         if serpapi_keys:
-            self._providers.append(SerpAPISearchProvider(serpapi_keys))
+            unsorted_providers.append(SerpAPISearchProvider(serpapi_keys))
             logger.info(f"已配置 SerpAPI 搜索，共 {len(serpapi_keys)} 个 API Key")
 
-        # 5. MiniMax（Coding Plan Web Search，结构化结果）
         if minimax_keys:
-            self._providers.append(MiniMaxSearchProvider(minimax_keys))
+            unsorted_providers.append(MiniMaxSearchProvider(minimax_keys))
             logger.info(f"已配置 MiniMax 搜索，共 {len(minimax_keys)} 个 API Key")
 
-        # 6. SearXNG（自建实例优先；未配置时可自动发现公共实例）
         searxng_provider = SearXNGSearchProvider(
             searxng_base_urls,
             use_public_instances=bool(searxng_public_instances_enabled and not searxng_base_urls),
         )
         if searxng_provider.is_available:
-            self._providers.append(searxng_provider)
+            unsorted_providers.append(searxng_provider)
             if searxng_base_urls:
                 logger.info("已配置 SearXNG 搜索，共 %s 个自建实例", len(searxng_base_urls))
             else:
                 logger.info("已启用 SearXNG 公共实例自动发现模式")
 
-        # 7. Anspire Search（实时智能搜索优化）
         if anspire_keys:
-            self._providers.insert(0, AnspireSearchProvider(anspire_keys))
+            unsorted_providers.append(AnspireSearchProvider(anspire_keys))
             logger.info(f"已配置 Anspire Search 搜索，共 {len(anspire_keys)} 个 API Key")
-        
-        # 8. Qwen Web Search（通义千问联网搜索，阿里云百炼 Responses API）
+
         if qwen_search_api_key:
-            self._providers.insert(0, QwenSearchProvider(
+            unsorted_providers.append(QwenSearchProvider(
                 api_key=qwen_search_api_key,
                 base_url=qwen_search_base_url,
                 model=qwen_search_model,
             ))
             logger.info("已配置 Qwen Web Search 搜索，model=%s", qwen_search_model)
-            
+
+        # 按 search_provider_priority 排序：优先级列表中的引擎按指定顺序排列，
+        # 未列出的引擎按 DEFAULT_PROVIDER_PRIORITY 中的相对顺序排在最后
+        priority_list = [p.strip() for p in (search_provider_priority or "").split(",") if p.strip()] if search_provider_priority else []
+        if not priority_list:
+            priority_list = list(self.DEFAULT_PROVIDER_PRIORITY)
+
+        def _sort_key(provider: BaseSearchProvider) -> tuple:
+            name = provider.name
+            if name in priority_list:
+                return (0, priority_list.index(name))
+            if name in self.DEFAULT_PROVIDER_PRIORITY:
+                return (1, self.DEFAULT_PROVIDER_PRIORITY.index(name))
+            return (2, 0)
+
+        self._providers = sorted(unsorted_providers, key=_sort_key)
+        ordered_names = [p.name for p in self._providers]
+        logger.info("搜索引擎优先级: %s", " > ".join(ordered_names) if ordered_names else "(无可用引擎)")
+
         if not self._providers:
             logger.warning("未配置任何搜索能力，新闻搜索功能将不可用")
 
@@ -2635,11 +2659,10 @@ class SearchService:
                 r'(浦银安盛|华泰柏瑞|景顺长城|交银施罗德|民生加银|前海开源|工银瑞信|'
                 r'汇添富|易方达|嘉实|南方|华安|国泰|天弘|招商|兴全|富国|银华|大成|'
                 r'万家|鹏华|中欧|平安|诺安|海富通|国寿|融通|长信|泓德|东方|东海|泰康|'
-                r'广发|华夏|博时|浦银|工银)'
+                r'广发|华夏|博时|浦银|工银|华宝|银华)'
             )
             name = re.sub(r'\s*(ETF|etf|Etf)\s*(联接)?\s*', ' ', name).strip()
-            name = re.sub(f'^{fund_companies}', '', name).strip()
-            name = re.sub(f'{fund_companies}$', '', name).strip()
+            name = re.sub(f'{fund_companies}', '', name).strip()
             name = re.sub(r'(指数|基金)\s*$', '', name).strip()
             if name and len(name) >= 2:
                 return f"{name}指数" if not name.endswith('指数') else name
@@ -2648,6 +2671,8 @@ class SearchService:
     @property
     def is_available(self) -> bool:
         """检查是否有可用的搜索引擎"""
+        if not self._search_enabled:
+            return False
         return any(p.is_available for p in self._providers)
 
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
@@ -3767,6 +3792,8 @@ def get_search_service() -> SearchService:
                     qwen_search_api_key=config.qwen_search_api_key,
                     qwen_search_base_url=config.qwen_search_base_url,
                     qwen_search_model=config.qwen_search_model,
+                    search_enabled=getattr(config, "search_enabled", True),
+                    search_provider_priority=getattr(config, "search_provider_priority", None),
                 )
     
     return _search_service

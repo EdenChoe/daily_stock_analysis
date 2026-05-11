@@ -16,7 +16,9 @@
 - 改 `portfolio_service.py` 或 `portfolio_import_service.py` 时，必须同步检查 `PortfolioRepository` 的 `_invalidate_account_cache_in_session` 缓存无效化范围
 - 改 `stock_service.py` 的股票代码格式处理时，必须确认 `normalize_stock_code()` 与 `data_provider/base.py` 的行为一致
 
-- 改 `search_service.py` 新增搜索 Provider 时，必须同步更新 `SearchService.__init__` 参数列表、`get_search_service()` 工厂传参、`has_search_capability_enabled()` 判断、`pipeline.py` 传参、`.env.example` 说明
+- 改 `search_service.py` 新增搜索 Provider 时，必须同步更新 `SearchService.__init__` 参数列表、`get_search_service()` 工厂传参、`has_search_capability_enabled()` 判断、`pipeline.py` 传参、`bot/commands/market.py` 传参、`.env.example` 说明、`DEFAULT_PROVIDER_PRIORITY` 列表
+- 改 `search_service.py` 的搜索引擎优先级时，注意 `DEFAULT_PROVIDER_PRIORITY` 类属性和 `search_provider_priority` 环境变量共同决定排序：`search_provider_priority` 显式配置时以配置为准，未配置时使用 `DEFAULT_PROVIDER_PRIORITY`；未列出的引擎按 `DEFAULT_PROVIDER_PRIORITY` 内的相对顺序排在最后
+- 改 `search_service.py` 的 `SEARCH_ENABLED` 开关时，注意 `is_available` 属性和 `has_search_capability_enabled()` 都会检查此开关；`SEARCH_ENABLED=false` 时 `__init__` 直接返回，不初始化任何 Provider，`is_available` 返回 false
 - 改 `QwenSearchProvider` 的响应解析逻辑时，注意 Qwen Responses API 输出格式不稳定：消息内容可能是 `**📰 标题**：格式` 或 `### 📰 新闻一：标题` 格式或编号列表格式，解析器必须兼容多种变体
 - 改 `search_service.py` 时，注意 `web_search_call.action.sources` 仅返回 `url` 和 `type`，不包含 title/snippet；标题和摘要需从 `message.content[].text` 中解析
 - 改 `QwenSearchProvider` 时，注意单次请求耗时约 60-120 秒，是搜索 Provider 中最慢的，测试时需设置足够 timeout

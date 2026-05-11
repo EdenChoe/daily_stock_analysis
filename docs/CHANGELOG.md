@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [新功能] QwenSearchProvider：接入 Qwen3.6-plus Responses API（web_search + web_extractor），作为搜索服务 Provider 链中 Anspire 之后的优先级位置；独立配置 `QWEN_SEARCH_API_KEY` / `QWEN_SEARCH_BASE_URL` / `QWEN_SEARCH_MODEL`，未配置时默认关闭；解析 Qwen 响应中 web_search_call URLs 和 message 富文本，提取结构化标题/摘要/链接/发布日期
 - [修复] QwenSearchProvider `published_date=None` 导致搜索结果被 `_filter_news_by_date` 全量丢弃（`drop_unknown`）：新增从 URL 路径和 snippet 中文的日期提取逻辑
 - [改进] ETF 搜索增强：ETF 搜索时自动附加跟踪指数名称（如"沪深300指数"）到搜索查询，新增"指数动态"搜索维度，`resolve_etf_index_name` 支持 Tushare 估值数据传递/静态映射/名称推导三级 fallback
+- [新功能] 新增 `SEARCH_ENABLED` 配置项，设为 `false` 可完全关闭新闻搜索（默认 `true`）
+- [新功能] 新增 `SEARCH_PROVIDER_PRIORITY` 配置项，可自定义搜索引擎优先级（逗号分隔，如 `Anspire,Tavily,QwenSearch,Bocha`）；默认 `Anspire,Tavily,QwenSearch,Bocha,Brave,SerpAPI,MiniMax,SearXNG`；未列出的引擎按内置默认顺序排在最后
 
 - [修复] 邮件通知多项修复：摘要行操作建议过长时退回信号映射（不再拼接 one_sentence 导致超长行）；核心结论显示限制 80→100 字符 + 超长显式加 `...`；⚪ 灰色图标统一为 🟡；量比/换手率 N/A 时不显示对应字段
 - [修复] 策略回测表全中文化（Strategy→策略 / Win Rate→胜率 等），且仅展示当前启用技能的回测数据

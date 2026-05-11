@@ -653,6 +653,8 @@ class Config:
     vision_provider_priority: str = "gemini,anthropic,openai"
 
     # === 搜索引擎配置（支持多 Key 负载均衡）===
+    search_enabled: bool = True  # 设为 false 可完全关闭新闻搜索功能
+    search_provider_priority: str = "Anspire,Tavily,QwenSearch,Bocha,Brave,SerpAPI,MiniMax,SearXNG"  # 搜索引擎优先级（逗号分隔，从高到低）
     anspire_api_keys: List[str] = field(default_factory=list)  # Anspire Search API Keys
     bocha_api_keys: List[str] = field(default_factory=list)  # Bocha API Keys
     minimax_api_keys: List[str] = field(default_factory=list)  # MiniMax API Keys
@@ -1205,6 +1207,10 @@ class Config:
         )
 
         # 解析搜索引擎 API Keys（支持多个 key，逗号分隔）
+        # 搜索开关与优先级
+        search_enabled = parse_env_bool(os.getenv('SEARCH_ENABLED'), True)
+        search_provider_priority = os.getenv('SEARCH_PROVIDER_PRIORITY', 'Anspire,Tavily,QwenSearch,Bocha,Brave,SerpAPI,MiniMax,SearXNG').strip()
+
         # Anspire Search
         anspire_keys_str = os.getenv('ANSPIRE_API_KEYS', '')
         anspire_api_keys = [k.strip() for k in anspire_keys_str.split(',') if k.strip()]
@@ -1348,6 +1354,8 @@ class Config:
                 or ""
             ),
             vision_provider_priority=os.getenv('VISION_PROVIDER_PRIORITY', 'gemini,anthropic,openai'),
+            search_enabled=search_enabled,
+            search_provider_priority=search_provider_priority,
             anspire_api_keys=anspire_api_keys,
             bocha_api_keys=bocha_api_keys,
             minimax_api_keys=minimax_api_keys,
@@ -2135,7 +2143,9 @@ class Config:
         return bool(self.searxng_base_urls) or bool(self.searxng_public_instances_enabled)
 
     def has_search_capability_enabled(self) -> bool:
-        """Whether any search provider is configured or SearXNG fallback is enabled."""
+        """Whether search is enabled and any search provider is configured."""
+        if not self.search_enabled:
+            return False
         return bool(
             self.anspire_api_keys
             or self.bocha_api_keys

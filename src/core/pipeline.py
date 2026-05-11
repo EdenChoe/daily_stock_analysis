@@ -118,6 +118,8 @@ class StockAnalysisPipeline:
                 qwen_search_api_key=self.config.qwen_search_api_key,
                 qwen_search_base_url=self.config.qwen_search_base_url,
                 qwen_search_model=self.config.qwen_search_model,
+                search_enabled=getattr(self.config, "search_enabled", True),
+                search_provider_priority=getattr(self.config, "search_provider_priority", None),
             )
         except Exception as exc:
             logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
