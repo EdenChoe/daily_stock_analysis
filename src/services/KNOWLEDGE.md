@@ -22,6 +22,8 @@
 - 改 `QwenSearchProvider` 的响应解析逻辑时，注意 Qwen Responses API 输出格式不稳定：消息内容可能是 `**📰 标题**：格式` 或 `### 📰 新闻一：标题` 格式或编号列表格式，解析器必须兼容多种变体
 - 改 `search_service.py` 时，注意 `web_search_call.action.sources` 仅返回 `url` 和 `type`，不包含 title/snippet；标题和摘要需从 `message.content[].text` 中解析
 - 改 `QwenSearchProvider` 时，注意单次请求耗时约 60-120 秒，是搜索 Provider 中最慢的，测试时需设置足够 timeout
+- **QwenSearch vs Anspire 耗时对比**：Anspire 平均 ~2.4s（1.3-3.8s），QwenSearch 平均 ~75s（72-80s），慢约 30 倍。QwenSearch 适合作为二级深度搜索（搜长文/深度分析），Anspire 适合快速大量拦截。默认优先级 `Anspire > Tavily > QwenSearch` 即此考量
+- **QwenSearch API 方式**：调用阿里云百炼 Responses API（非标准 chat completions），通过 `tools: [web_search, web_extractor]` 触发联网搜索；响应格式为 Markdown 文本（非 JSON），标题格式为 `**📰 标题**：内容` 或 `### 📰 新闻一：标题`
 - 改 `QwenSearchProvider` 时，必须确保 `SearchResult.published_date` 不为 None：`_filter_news_by_date` 会把 `published_date=None` 的结果全部 `drop_unknown` 丢弃，导致 `kept=0`。解析器从 snippet 中的中文日期（`2026年5月8日`、`5月8日`）和 URL 中的 ISO 日期（`/2026-05-07/`）提取日期；若仍无法提取，应设为当天日期而非 None
 - 改 `search_comprehensive_intel()` 或 `search_stock_news()` 时，注意新增了 `index_name` 参数，`pipeline.py` 从 `fundamental_context['etf_valuation']['valuation']['index_name']` 提取并传入；若参数缺失，`resolve_etf_index_name` 自动 fallback 到静态映射或名称推导
 - 改 `SearchService.resolve_etf_index_name()` 时：优先级为 pipeline 传入（来自 Tushare `etf_valuation`）> `US_INDEX_MAPPING` > ETF 名称推导（去掉 ETF/基金公司/联接 + 加"指数"后缀）。**禁止**新增任何 ETF→指数名的静态映射字典——历史静态映射已被证实全部错误（159825→半导体指数、517770→黄金指数），唯一可靠来源是 Tushare API 运行时数据
