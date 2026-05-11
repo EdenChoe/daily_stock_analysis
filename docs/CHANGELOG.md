@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] ETF 估值 income/balancesheet 缓存覆盖度采样修复：从单只股票（a_codes[0]）改为多只采样（5-6 只）取缓存日期并集，避免单只股数据完整导致误判"全量缓存命中"而跳过 API 拉取（399967 中证军工 pe_n 从 6 → 全量；512890 红利低波 pe_n 从 19% → 100%）；`--full-recalculate` 时也强制重取 income/balancesheet（此前仅 `force_rebuild` 触发全量拉取）
 - [修复] RiskAgent `_inject_cached_data()` override：ETF/指数标的下排除 `fundamental_context`（PE/PB 历史分位数据）注入 LLM 上下文，防止估值分位数据泄露到风控 LLM 产生虚假"估值偏高"风险 flag
 - [修复] ETF 风控强化：P1 — ETF 仅当有 high 级别风险 flag 时才触发 signal 降级（ETF 风控 agent 仅见技术面数据，medium flag 过于脆弱，LLM 在细微上下文差异下可翻转）；P2 — ETF 改用渐进式扣分（hold -10 / sell -20 / strong_sell -30）替代硬 band clamp 强制压入 [20,39]，保留分数相对排序
-- [修复] ETF 估值 PE_TTM 5Y 样本量守卫：n<10 时清空全部估值指标（PE/PB/PS/ROE=None, percentiles={}），标记为无效估值数据，防止稀疏数据伪分位值误导 LLM 决策（影响 11 只指数）；修复 `result.errors = errors` 覆盖 `_compute_percentiles` 已有 errors 的 bug
+- [改进] ETF 估值稀疏数据守卫阈值从 n<10 降为 n<5：原阈值导致 11/24 ETF 估值全空（PB/PS 年度数据有 25+ 个点但被 PE TTM 连坐清空）；降为 n<5 后大幅恢复数据展示，同时保留对极端稀疏的保护；新增 `[估值n值]` DEBUG 日志输出各指标/窗口的 n 值和 OK/SPARSE 状态
 - [修复] SQLite 写入锁竞争修复：`record_llm_usage()` 和 `upsert_summary()` 改为通过 `_run_write_transaction()` 写入，统一走 SQLite `BEGIN IMMEDIATE` + retry，消除这两条路径绕过重试机制导致的 5-15 次/轮 database lock 错误
 - [修复] DecisionAgent `str.get()` 崩溃修复：`core_conclusion` 字段 LLM 有时返回 str 而非 dict，新增 `isinstance(core_raw, dict)` 守卫，防止 `str.get()` AttributeError 导致整个 Agent 报告解析失败
 - [修复] ETF 资金流向/龙虎榜 guard 下沉：`get_capital_flow_context()` 和 `get_dragon_tiger_context()` 函数入口新增 `_is_etf_code()` 守卫，防止 ETF 代码被当作个股传入底层 API（此前仅在 `get_fundamental_context()` 层面做了 shortcut，这两个函数作为公开接口也可被独立调用）

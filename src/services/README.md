@@ -59,3 +59,6 @@ PE 采用**整体法 + TTM**：`PE = Σ(成分股总市值_元) / Σ(TTM净利�
 - 2026-05-07 — PE/PB/PS 分位点修复 look-ahead bias：权重日期按期间匹配财报
 - 2026-05-04 — 修复 PE calculation bug：drop_duplicates 从合并 DataFrame 改为 per-stock 执行
 - 2026-04-30 — 新增 EtfValuationService 和 EtfValuationCache
+
+- 2026-05-11 — 估值守卫阈值从 n<10 降为 n<5，缓解 PE 数据稀疏导致的估值全空问题（11/24 ETF 受影响）；新增 debug 日志打印各指标各窗口 n 值
+- 2026-05-11 — LLM 最终决策评分高度稳定：3 只 ETF 各跑 2 次（无搜索+休市），平均差异 1.7 分；确认此前 29 分波动主因来自实时数据注入 + 新闻搜索变异性

@@ -39,3 +39,6 @@
 - **2026-05-10** — QwenSearchProvider `published_date=None` 导致全部结果被 `drop_unknown` 丢弃：`_filter_news_by_date()` 对 `published_date=None` 的结果计为 `drop_unknown` 并跳过，Qwen Responses API 不返回发布时间字段 → 根因：解析器未从 snippet/URL 中提取日期 → 正确做法：`_parse_markdown_results` 新增 URL 路径日期提取（`/YYYY/MM/DD/`）和 snippet 中文日期提取（`YYYY年M月D日`、`M月D日`），优先使用 URL 日期、其次 snippet 日期
 
 - **2026-05-07** — per-stock 去重 bug：在合并后的 DataFrame 上 `drop_duplicates(subset=['end_date'])` 导致所有股票共享同一 end_date，37/41 的股票被丢弃 → 根因：全局去重不区分股票代码 → 正确做法：先按 `ts_code` 分组，每组内独立 `drop_duplicates`
+- **2026-05-11** — 估值守卫阈值 n<10 过严导致 11/24 ETF 估值全空：PE 需季度利润表做 TTM 反推，大部分成分股仅年报有数据，5Y 内 PE 点 <10 触发守卫清空 PB/PS/ROE → 根因：守卫阈值过高且按 PE 单一指标连坐所有指标 → 正确做法：阈值从 10 降为 5，后续考虑按指标独立守卫 + 保留 current 值仅隐藏分位点
+- **2026-05-11** — LLM 最终决策评分高度稳定（无搜索 + 休市时）：3 只 ETF 各跑 2 次，平均差异 1.7 分（159891: 76→75, 159883: 75→72, 515950: 71→72） → 确认此前观测到的 29 分波动主要来自实时盘中数据注入（`ENABLE_REALTIME_TECHNICAL_INDICATORS`）+ 新闻搜索结果差异 → `ENABLE_REALTIME_TECHNICAL_INDICATORS=false` 可消除技术指标漂移
+- **2026-05-11** — `parse_env_bool` 假值集合不含 `flase`：`.env` 中 `SEARCH_ENABLED=flase`（拼写错误）被当作 truthy 处理，因为 `"flase" not in {"0","false","no","off"}` → 根因：`parse_env_bool` 采用 falsy 白名单而非 truthy 黑名单 → 潜在改进：对不在白名单的值打印 warning

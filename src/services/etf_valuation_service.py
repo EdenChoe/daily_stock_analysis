@@ -811,10 +811,24 @@ class EtfValuationService:
                     series, cur_val
                 )
 
-        # Insufficient data check: if PE_TTM 5Y has < 10 data points the
+        # Debug: log sample sizes for all windows and metrics
+        import logging
+        _log = logging.getLogger(__name__)
+        for metric_name, windows in result.percentiles.items():
+            for win_name, pdata in windows.items():
+                if pdata is not None:
+                    n_val = pdata.n
+                    status = 'OK' if n_val >= 5 else 'SPARSE'
+                    _log.debug(
+                        '[估值n值] %s %s | n=%d | status=%s | cur_val=%.4f',
+                        metric_name, win_name, n_val, status,
+                        getattr(result, f'current_{metric_name.lower().replace("_ttm", "")}') or 0
+                    )
+
+        # Insufficient data check: if PE_TTM 5Y has < 5 data points the
         # percentile is statistically meaningless — invalidate all valuation.
         pe_5y = result.percentiles.get('PE_TTM', {}).get('5Y')
-        if pe_5y is not None and pe_5y.n < 10:
+        if pe_5y is not None and pe_5y.n < 5:
             result.current_pe = None
             result.current_pb = None
             result.current_ps = None

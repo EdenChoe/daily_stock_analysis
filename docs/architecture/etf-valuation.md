@@ -116,16 +116,17 @@ for code in annual['ts_code'].unique():
 
 百分位含义：当前值在历史上低于多少比例的值。如 PE 在 ALL 窗口分位 15%，表示历史上 15% 的时间 PE 更低，85% 的时间 PE 更高，即当前处于低估区间。
 
-### 7. 样本量不足守卫（N<10 Suppression）
+### 7. 样本量不足守卫（N<5 Suppression）
 
 部分指数（如中证军工 399967）因成分股季度利润表数据稀疏，TTM 去累计法仅能在年报节点（1231）产出有效 PE，导致全年仅有 ~6 个 PE 数据点。此时计算的百分位（如"5Y 分位 80%"）统计意义极弱，会误导 LLM 决策。
 
 **守卫逻辑**（`_compute_percentiles` 末尾）：
 - 检查 PE_TTM 5Y 窗口的样本数 `n`
-- 若 `n < 10`：将 `current_pe/pb/ps/roe` 全部置为 `None`，清空 `percentiles`，追加 error 说明
+- 若 `n < 5`：将 `current_pe/pb/ps/roe` 全部置为 `None`，清空 `percentiles`，追加 error 说明
 - 下游（Markdown 渲染、Agent prompt 注入）检测到 `current_pe is None` 时跳过估值板块展示
+- 每个指标/窗口的 n 值通过 `[估值n值]` DEBUG 日志输出，标注 `OK`（n>=5）或 `SPARSE`（n<5）
 
-**影响**：11 只指数被标记为无效估值，13 只指数有充分数据继续正常展示。
+**历史调整**：原阈值 n<10 导致 11/24 ETF 估值全空（PB/PS 年度数据有 25+ 个点但被 PE 连坐清空）。2026-05-11 降为 n<5，大幅减少无效清空，同时保留对极端稀疏数据的保护。典型数据：159891（医疗）PE_TTM 3Y n=4（SPARSE）、5Y n=47（OK）、ALL n=186（OK）；3Y 分位在报告中显示为 `--`，5Y/ALL 正常展示。
 
 ### 8. 估值区间分类
 
@@ -220,6 +221,7 @@ for code in annual['ts_code'].unique():
 
 ## Changelog
 
+- 2026-05-11 — 稀疏数据守卫阈值从 n<10 降为 n<5；新增 `[估值n值]` DEBUG 日志输出（指标/窗口/n值/状态），方便排查估值全空问题
 - 2026-05-10 — 新增 PE_TTM 5Y 样本量不足守卫（n<10 时清空全部估值指标，标记为无效数据）；修复 `result.errors` 覆盖 bug
 - 2026-05-10 — income/balancesheet 缓存覆盖度采样修复：单只股票 → 多只采样取并集；`--full-recalculate` 时也强制重取
 - 2026-05-09 — 新增 daily_basic 并发控制：BoundedSemaphore 限流 batch_get_stock_daily_basic()，全量重建时降为 2，解决多 ETF 并发争抢 Tushare API 导致估值耗时指数增长
