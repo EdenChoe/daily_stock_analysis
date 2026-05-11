@@ -1676,7 +1676,8 @@ class NotificationService(
         self,
         content: str,
         email_stock_codes: Optional[List[str]] = None,
-        email_send_to_all: bool = False
+        email_send_to_all: bool = False,
+        email_subject: Optional[str] = None,
     ) -> bool:
         """
         统一发送接口 - 向所有已配置的渠道发送
@@ -1769,7 +1770,7 @@ class NotificationService(
                             image_bytes, receivers=receivers
                         )
                     else:
-                        result = self.send_to_email(content, receivers=receivers)
+                        result = self.send_to_email(content, receivers=receivers, subject=email_subject)
                 elif channel == NotificationChannel.PUSHOVER:
                     result = self.send_to_pushover(content)
                 elif channel == NotificationChannel.PUSHPLUS:

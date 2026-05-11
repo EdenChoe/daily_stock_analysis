@@ -287,6 +287,12 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--monitor',
+        action='store_true',
+        help='启用盘中买卖点监测模式（每30分钟检查信号变化）'
+    )
+
+    parser.add_argument(
         '--webui',
         action='store_true',
         help='启动 Web 管理界面'
@@ -702,6 +708,40 @@ def start_bot_stream_clients(config: Config) -> None:
             logger.error(f"[Main] Failed to start Feishu Stream client: {exc}")
 
 
+def run_monitor_mode(config: Config, monitor_codes: List[str]) -> None:
+    """Run the intraday buy/sell signal monitor."""
+    logger.info("===== 盘中信号监测模式 =====")
+    logger.info("监控列表: %s", ", ".join(monitor_codes))
+    logger.info("检查间隔: %d 分钟", config.monitor_interval_minutes)
+
+    from src.monitor.signal_extractor import SignalExtractor
+    from src.monitor.signal_tracker import SignalTracker
+    from src.monitor.monitor_service import MonitorService
+    from src.storage import get_db
+    from data_provider import DataFetcherManager
+    from src.notification import NotificationService
+
+    extractor = SignalExtractor()
+    tracker = SignalTracker(db_path="data/monitor_state.db")
+    db = get_db()
+    fetcher = DataFetcherManager()
+    notifier = NotificationService()
+
+    try:
+        svc = MonitorService(
+            stock_codes=monitor_codes,
+            config=config,
+            signal_tracker=tracker,
+            signal_extractor=extractor,
+            db=db,
+            fetcher_manager=fetcher,
+            notifier=notifier,
+        )
+        svc.run_loop(interval_minutes=config.monitor_interval_minutes)
+    finally:
+        tracker.close()
+
+
 def _resolve_scheduled_stock_codes(stock_codes: Optional[List[str]]) -> Optional[List[str]]:
     """Scheduled runs should always read the latest persisted watchlist."""
     if stock_codes is not None:
@@ -972,6 +1012,16 @@ def main() -> int:
                 background_tasks=background_tasks,
                 schedule_time_provider=schedule_time_provider,
             )
+            return 0
+
+        # 模式2.5: 盘中监测模式
+        monitor_enabled = getattr(args, 'monitor', False) or getattr(config, 'monitor_enabled', False)
+        if monitor_enabled:
+            monitor_codes = getattr(config, 'monitor_stock_list', []) or stock_codes
+            if not monitor_codes:
+                logger.error("盘中监测模式已启用但未配置监控列表 (MONITOR_STOCK_LIST)")
+                return 1
+            run_monitor_mode(config, monitor_codes)
             return 0
 
         # 模式3: 正常单次运行

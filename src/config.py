@@ -585,6 +585,11 @@ class Config:
     # === 自选股配置 ===
     stock_list: List[str] = field(default_factory=list)
 
+    # === 盘中监控配置 ===
+    monitor_stock_list: List[str] = field(default_factory=list)
+    monitor_enabled: bool = False
+    monitor_interval_minutes: int = 30
+
     # === 飞书云文档配置 ===
     feishu_app_id: Optional[str] = None
     feishu_app_secret: Optional[str] = None
@@ -1071,7 +1076,24 @@ class Config:
         # 如果没有配置，使用默认的示例股票
         if not stock_list:
             stock_list = ['600519', '000001', '300750']
-        
+
+        # 解析监控列表（独立的 MONITOR_STOCK_LIST）
+        monitor_list_str = cls._resolve_env_value(
+            'MONITOR_STOCK_LIST',
+            default='',
+            prefer_env_file=True,
+        )
+        monitor_stock_list = [
+            (c or "").strip().upper()
+            for c in monitor_list_str.split(',')
+            if (c or "").strip()
+        ]
+        monitor_enabled = parse_env_bool(os.getenv('MONITOR_ENABLED'), default=False)
+        # If MONITOR_STOCK_LIST is set, auto-enable monitor
+        if monitor_stock_list and not monitor_enabled:
+            monitor_enabled = True
+        monitor_interval = int(os.getenv('MONITOR_INTERVAL_MINUTES', '30').strip())
+
         # === LiteLLM multi-key parsing ===
         # GEMINI_API_KEYS (comma-separated) > GEMINI_API_KEY (single)
         _gemini_keys_raw = os.getenv('GEMINI_API_KEYS', '')
@@ -1304,6 +1326,9 @@ class Config:
 
         return cls(
             stock_list=stock_list,
+            monitor_stock_list=monitor_stock_list,
+            monitor_enabled=monitor_enabled,
+            monitor_interval_minutes=monitor_interval,
             feishu_app_id=os.getenv('FEISHU_APP_ID'),
             feishu_app_secret=os.getenv('FEISHU_APP_SECRET'),
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),

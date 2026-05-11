@@ -1,0 +1,34 @@
+# src/monitor/ — 盘中买卖信号监测
+
+开盘时段每 N 分钟拉实时行情，与上一交易日报告中的买卖信号比对，仅在信号方向变化时推送通知。
+
+## 关键文件
+
+| 文件 | 职责 |
+|------|------|
+| `signal_extractor.py` | 从 `AnalysisResult` 提取空仓/持仓两视角的 BUY/HOLD/SELL 信号 |
+| `signal_tracker.py` | SQLite 持久化上次推送的信号状态，计算 diff |
+| `monitor_service.py` | 主循环：加载报告 → 取行情 → 提取信号 → 比对 → 推送 |
+
+## 设计要点
+
+- **与 pipeline 完全解耦**：监控模块只读 DB 中的 `AnalysisHistory` 和 `DataFetcherManager.get_realtime_quote()`，不依赖 `StockAnalysisPipeline`
+- **信号源**：优先取报告的 `dashboard.core_conclusion.position_advice.{no_position,has_position}`，缺失时回退到报告顶层 `operation_advice`
+- **状态存储**：使用独立 SQLite 文件 `data/monitor_state.db`（非主库），进程重启后增量推送不受影响的
+- **推送规则**：
+  - 首次运行（或 tracker 清空后）→ 全量推送，标注"开盘全量推送"
+  - 后续运行 → 仅信号方向变化时推送（HOLD→BUY、BUY→SELL 等），标注变化箭头
+- **排序**：BUY 在前，HOLD 在中，SELL 在后
+- **买卖点原文**：BUY 信号展示 `no_position` 原文，SELL 信号展示 `has_position` 原文，HOLD 不展示原文
+- **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市，全休时跳过
+
+## 已知陷阱
+
+- **`NotificationService.send()` 接收 Markdown 字符串**：不是 `send_to_all_channels()`，监控模块有自己的 report 格式生成逻辑，不经过 `generate_aggregate_report()`
+- **实时行情失败不阻断**：`get_realtime_quote()` 失败时降级使用报告中存储的价格（`raw_result.current_price`）
+- **无基准报告时静默跳过**：`get_analysis_history()` 返回空时该标的跳过本轮，不推送错误
+- **`_advice_to_signal()` 只匹配精确中文词汇**：`{买入,加仓} → BUY`，`{持有,观望} → HOLD`，`{卖出,减仓} → SELL`，其他一律回退 HOLD。长文本如"可在1.047附近轻仓试多"不会匹配到 BUY，需靠 `operation_advice` 字段兜底
+
+## Changelog
+
+- 2026-05-11 — 初始实现：SignalExtractor + SignalTracker + MonitorService 三组件，支持开盘全量推送 + 盘中间隔增量推送，排序 BUY 优先，附加买卖点原文

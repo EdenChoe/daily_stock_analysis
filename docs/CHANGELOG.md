@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [新功能] 盘中买卖信号监测：新增 `src/monitor/` 模块（SignalExtractor + SignalTracker + MonitorService），开盘时段每 N 分钟拉实时行情与上一交易日报告比对，仅在信号方向变化时推送通知；支持全量推送（开盘）和增量推送（盘中间隔），邮件/企微/飞书等全渠道覆盖
+- [新功能] 监测配置项：`MONITOR_STOCK_LIST`（独立监控列表）、`MONITOR_ENABLED`、`MONITOR_INTERVAL_MINUTES`；CLI 入口 `--monitor`
 - [改进] 分析失败标的上报：成交量不可靠时 pipeline 返回 `AnalysisResult(success=False)` 携带失败原因（替代此前静默 `return None`），`run()` 收集失败项并写入通知报告末尾「⚠️ 分析失败标的」表格；覆盖所有通知渠道（邮件/飞书/企微/钉钉/Telegram）及本地报告保存和飞书云文档
 - [改进] ETF 成交量增强 fallback 链扩展为三级：Tushare → AkShare → YFinance（全球指数 NDX/SPX/N225），三级均失败才标记 volume_unreliable
 - [改进] YfinanceFetcher 新增 get_index_daily_data() 方法，支持获取全球指数（纳斯达克100、标普500、日经225）日线数据用于 ETF 成交量增强
