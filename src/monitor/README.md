@@ -16,10 +16,11 @@
 - **信号源**：优先取报告的 `dashboard.core_conclusion.position_advice.{no_position,has_position}`，缺失时回退到报告顶层 `operation_advice`
 - **状态存储**：使用独立 SQLite 文件 `data/monitor_state.db`（非主库），进程重启后增量推送不受影响的
 - **推送规则**：
-  - 首次运行（或 tracker 清空后）→ 全量推送，标注"开盘全量推送"
-  - 后续运行 → 仅信号方向变化时推送（HOLD→BUY、BUY→SELL 等），标注变化箭头
+  - 每日首次运行 → 全量推送，标注"开盘全量推送"（按日期缓存，跨进程重启保持）
+  - 同日后续运行 → 仅信号方向变化时推送（HOLD→BUY、BUY→SELL 等），标注变化箭头
+- **日期缓存**：`monitor_daily_state` 表记录每日全量推送状态，确保进程重启后当日首次仍为全量推送
 - **排序**：BUY 在前，HOLD 在中，SELL 在后
-- **买卖点原文**：BUY 信号展示 `no_position` 原文，SELL 信号展示 `has_position` 原文，HOLD 不展示原文
+- **买卖点展示**：优先使用结构化狙击点位（`ideal_buy`/`stop_loss`/`take_profit`，来自分析报告 `sniper_points`），格式为 `入场: 1.05 | 止损: 1.04 | 目标: 1.14`；缺失时回退到 `position_advice` 原文
 - **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市，全休时跳过
 
 ## 已知陷阱
@@ -28,7 +29,10 @@
 - **实时行情失败不阻断**：`get_realtime_quote()` 失败时降级使用报告中存储的价格（`raw_result.current_price`）
 - **无基准报告时静默跳过**：`get_analysis_history()` 返回空时该标的跳过本轮，不推送错误
 - **`_advice_to_signal()` 只匹配精确中文词汇**：`{买入,加仓} → BUY`，`{持有,观望} → HOLD`，`{卖出,减仓} → SELL`，其他一律回退 HOLD。长文本如"可在1.047附近轻仓试多"不会匹配到 BUY，需靠 `operation_advice` 字段兜底
+- **结构化狙击点位可能为空**：`AnalysisHistory.ideal_buy` 等 Float 列在旧记录中为 NULL，此时回退展示 `position_advice` 原文；若原文也为空，HOLD 不展示详情
 
 ## Changelog
 
+- 2026-05-12 — 新增日期缓存：`monitor_daily_state` 表 + 日期感知的 `_is_first_push()`，确保进程重启后当日首次仍为全量推送
+- 2026-05-12 — 新增结构化买卖点展示：读取 DB 中 `ideal_buy`/`stop_loss`/`take_profit` Float 列，替代冗长的 `position_advice` 原文；缺失时自动回退原文
 - 2026-05-11 — 初始实现：SignalExtractor + SignalTracker + MonitorService 三组件，支持开盘全量推送 + 盘中间隔增量推送，排序 BUY 优先，附加买卖点原文

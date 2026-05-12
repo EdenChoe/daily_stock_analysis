@@ -42,6 +42,11 @@ class MonitorSignal:
     trend_prediction: str = ""
     no_position_text: str = ""   # 空仓买卖点原文
     has_position_text: str = ""  # 持仓买卖点原文
+    # Structured sniper points (Float from AnalysisHistory)
+    ideal_buy: Optional[float] = None
+    secondary_buy: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
 
 
 class SignalExtractor:
@@ -83,4 +88,8 @@ class SignalExtractor:
             buy_reason=(result.buy_reason or "").strip(),
             report_operation_advice=(result.operation_advice or "").strip(),
             trend_prediction=(result.trend_prediction or "").strip(),
+            ideal_buy=getattr(result, 'ideal_buy', None),
+            secondary_buy=getattr(result, 'secondary_buy', None),
+            stop_loss=getattr(result, 'stop_loss', None),
+            take_profit=getattr(result, 'take_profit', None),
         )

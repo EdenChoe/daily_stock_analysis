@@ -133,7 +133,9 @@ class TestMonitorServiceRunOnce(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_subsequent_run_no_changes_returns_empty(self):
-        # Seed tracker with "already pushed" state
+        # Mark today's full push as done AND seed tracker state
+        today = datetime.now().strftime("%Y-%m-%d")
+        self.tracker.mark_full_push_sent(today)
         self.tracker.update_signal("600519", no_pos="HOLD", has_pos="HOLD")
         self._setup_baseline_reports(
             **{"600519": _make_db_row("600519", operation_advice="持有", decision_type="hold")}
@@ -147,6 +149,8 @@ class TestMonitorServiceRunOnce(unittest.TestCase):
         self.assertEqual(len(changes), 0)
 
     def test_subsequent_run_with_change_returns_diff(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        self.tracker.mark_full_push_sent(today)
         self.tracker.update_signal("600519", no_pos="HOLD", has_pos="HOLD")
         self._setup_baseline_reports(
             **{"600519": _make_db_row("600519", operation_advice="买入", decision_type="buy")}
@@ -201,6 +205,48 @@ class TestMonitorServiceRunOnce(unittest.TestCase):
             changes, is_full = svc.run_once()
 
         self.assertEqual(len(changes), 0)
+
+    # ------------------------------------------------------------------
+    # Feature 1: Daily full-push tracking
+    # ------------------------------------------------------------------
+
+    def test_full_push_recorded_after_run_once(self):
+        self._setup_baseline_reports(
+            **{"600519": _make_db_row("600519", operation_advice="持有")}
+        )
+        self._setup_realtime_quotes(**{"600519": _FakeQuote(1680.0)})
+        svc = self._make_service()
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        self.assertFalse(self.tracker.is_full_push_sent_today(today_str))
+
+        changes, is_full = svc.run_once()
+
+        self.assertTrue(is_full)
+        self.assertTrue(self.tracker.is_full_push_sent_today(today_str))
+
+    def test_second_run_after_full_push_is_incremental(self):
+        self._setup_baseline_reports(
+            **{"600519": _make_db_row("600519", operation_advice="持有")}
+        )
+        self._setup_realtime_quotes(**{"600519": _FakeQuote(1680.0)})
+        svc = self._make_service()
+
+        changes1, is_full1 = svc.run_once()
+        self.assertTrue(is_full1)
+
+        changes2, is_full2 = svc.run_once()
+        self.assertFalse(is_full2)
+
+    def test_no_baseline_does_not_record_full_push(self):
+        self._setup_baseline_reports()  # empty
+        svc = self._make_service()
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        changes, is_full = svc.run_once()
+
+        self.assertTrue(is_full)  # "first" by date check
+        self.assertFalse(self.tracker.is_full_push_sent_today(today_str))
 
 
 class TestMonitorServiceNotification(unittest.TestCase):
@@ -271,6 +317,48 @@ class TestMonitorServiceNotification(unittest.TestCase):
         svc = self._make_service()
         svc._push_signals(changes, is_full=True)
         self.mock_notifier.send.assert_not_called()
+
+    def test_full_push_shows_sniper_points(self):
+        changes = [
+            SignalChange(
+                code="600519", name="茅台",
+                old_no_position_signal=None, new_no_position_signal="BUY",
+                old_has_position_signal=None, new_has_position_signal="HOLD",
+                current_price=1680.0, change_pct=1.2,
+                ideal_buy=1650.0, stop_loss=1620.0, take_profit=1750.0,
+                report_operation_advice="买入",
+            ),
+        ]
+        svc = self._make_service()
+        svc._push_signals(changes, is_full=True)
+
+        self.mock_notifier.send.assert_called_once()
+        report = self.mock_notifier.send.call_args[0][0]
+        self.assertIn("入场", report)
+        self.assertIn("1650.00", report)
+        self.assertIn("止损", report)
+        self.assertIn("1620.00", report)
+        self.assertIn("目标", report)
+        self.assertIn("1750.00", report)
+
+    def test_no_sniper_points_shows_raw_position_advice(self):
+        changes = [
+            SignalChange(
+                code="600519", name="茅台",
+                old_no_position_signal=None, new_no_position_signal="BUY",
+                old_has_position_signal=None, new_has_position_signal="HOLD",
+                current_price=1680.0, change_pct=1.2,
+                ideal_buy=None, stop_loss=None, take_profit=None,
+                no_position_text="可在1650附近轻仓试多",
+                report_operation_advice="买入",
+            ),
+        ]
+        svc = self._make_service()
+        svc._push_signals(changes, is_full=True)
+
+        self.mock_notifier.send.assert_called_once()
+        report = self.mock_notifier.send.call_args[0][0]
+        self.assertIn("轻仓试多", report)
 
 
 if __name__ == "__main__":

@@ -393,6 +393,12 @@ class AnalysisResult:
     # ========== 模型标记（Issue #528）==========
     model_used: Optional[str] = None  # 分析使用的 LLM 模型（完整名，如 gemini/gemini-2.0-flash）
 
+    # ========== 结构化买卖点（来自 dashboard.sniper_points，已由 storage 层解析为 Float）==========
+    ideal_buy: Optional[float] = None
+    secondary_buy: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+
     # ========== 历史对比（Report Engine P0）==========
     query_id: Optional[str] = None  # 本次分析 query_id，用于历史对比时排除本次记录
 

@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS monitor_signal_state (
 );
 """
 
+DAILY_STATE_DDL = """
+CREATE TABLE IF NOT EXISTS monitor_daily_state (
+    date                TEXT PRIMARY KEY,
+    full_push_sent_at   TEXT NOT NULL
+);
+"""
+
 
 @dataclass
 class SignalChange:
@@ -46,6 +53,11 @@ class SignalChange:
     trend_prediction: str = ""
     no_position_text: str = ""   # 空仓买卖点原文
     has_position_text: str = ""  # 持仓买卖点原文
+    # Structured sniper points (Float from AnalysisHistory)
+    ideal_buy: Optional[float] = None
+    secondary_buy: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
 
 
 class SignalTracker:
@@ -60,6 +72,7 @@ class SignalTracker:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(DDL)
+        self._conn.execute(DAILY_STATE_DDL)
         self._conn.commit()
 
     def close(self):
@@ -104,6 +117,26 @@ class SignalTracker:
             self.update_signal(
                 code, no_pos=sig.no_position_signal, has_pos=sig.has_position_signal
             )
+
+    # ------------------------------------------------------------------
+    # Daily state (full-push tracking)
+    # ------------------------------------------------------------------
+
+    def is_full_push_sent_today(self, date_str: str) -> bool:
+        """Check if today's date already has a full push recorded."""
+        row = self._conn.execute(
+            "SELECT 1 FROM monitor_daily_state WHERE date = ?", (date_str,)
+        ).fetchone()
+        return row is not None
+
+    def mark_full_push_sent(self, date_str: str) -> None:
+        """Record that a full push was sent for today."""
+        now = datetime.now().isoformat()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO monitor_daily_state (date, full_push_sent_at) VALUES (?, ?)",
+            (date_str, now),
+        )
+        self._conn.commit()
 
     # ------------------------------------------------------------------
     # Diff computation
@@ -154,6 +187,10 @@ class SignalTracker:
                         trend_prediction=sig.trend_prediction,
                         no_position_text=sig.no_position_text,
                         has_position_text=sig.has_position_text,
+                        ideal_buy=sig.ideal_buy,
+                        secondary_buy=sig.secondary_buy,
+                        stop_loss=sig.stop_loss,
+                        take_profit=sig.take_profit,
                     )
                 )
 

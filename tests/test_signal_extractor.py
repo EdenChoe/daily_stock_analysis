@@ -150,5 +150,27 @@ class TestSignalExtractorMetadata(unittest.TestCase):
         self.assertEqual(signal.change_pct, 1.5)
 
 
+class TestSignalExtractorSniperPoints(unittest.TestCase):
+    """Test structured sniper points are carried through."""
+
+    def setUp(self):
+        self.extractor = SignalExtractor()
+
+    def test_sniper_points_preserved_when_available(self):
+        result = _make_result(ideal_buy=18.50, stop_loss=17.80, take_profit=20.00)
+        signal = self.extractor.extract(result)
+        self.assertEqual(signal.ideal_buy, 18.50)
+        self.assertEqual(signal.stop_loss, 17.80)
+        self.assertEqual(signal.take_profit, 20.00)
+        self.assertIsNone(signal.secondary_buy)
+
+    def test_sniper_points_none_when_missing(self):
+        result = _make_result()
+        signal = self.extractor.extract(result)
+        self.assertIsNone(signal.ideal_buy)
+        self.assertIsNone(signal.stop_loss)
+        self.assertIsNone(signal.take_profit)
+
+
 if __name__ == "__main__":
     unittest.main()

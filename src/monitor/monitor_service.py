@@ -84,6 +84,11 @@ class MonitorService:
         # 4. Persist current state for next cycle
         self.tracker.update_all(current_signals)
 
+        # 5. Mark today's full push as sent
+        if is_full_push and current_signals:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            self.tracker.mark_full_push_sent(today_str)
+
         if is_full_push:
             logger.info(
                 "Monitor: full push — %d codes, %d changes",
@@ -101,11 +106,9 @@ class MonitorService:
     # ------------------------------------------------------------------
 
     def _is_first_push(self) -> bool:
-        """Return True if no code has been pushed yet this session."""
-        for code in self.stock_codes:
-            if self.tracker.get_last_signal(code) is not None:
-                return False
-        return True
+        """Return True if today has NOT had a full push yet."""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        return not self.tracker.is_full_push_sent_today(today_str)
 
     def _load_baseline_reports(self) -> Dict[str, AnalysisResult]:
         """Load the latest AnalysisResult for each monitored code from DB.
@@ -120,6 +123,12 @@ class MonitorService:
                 logger.debug("Monitor: no baseline report for %s", code)
                 continue
             latest = history[0]
+
+            # Read sniper point columns directly from AnalysisHistory row
+            sniper_ideal_buy = getattr(latest, 'ideal_buy', None)
+            sniper_secondary_buy = getattr(latest, 'secondary_buy', None)
+            sniper_stop_loss = getattr(latest, 'stop_loss', None)
+            sniper_take_profit = getattr(latest, 'take_profit', None)
 
             # Extract fields from raw_result JSON if available
             current_price = None
@@ -155,6 +164,10 @@ class MonitorService:
                     change_pct=change_pct,
                     analysis_summary=analysis_summary,
                     buy_reason=buy_reason,
+                    ideal_buy=sniper_ideal_buy,
+                    secondary_buy=sniper_secondary_buy,
+                    stop_loss=sniper_stop_loss,
+                    take_profit=sniper_take_profit,
                 )
                 # Attach raw position texts for downstream enrichment
                 setattr(result, '_no_position_text', no_position_text)
@@ -249,23 +262,51 @@ class MonitorService:
                 )
 
         # Append per-stock signal detail
-        # BUY  → show no_position_text (empty-position buy advice)
-        # SELL → show has_position_text (position-holder sell advice)
+        # BUY  → structured sniper points (or fallback to raw text)
+        # SELL → structured sniper points (or fallback to raw text)
         # HOLD → nothing
         detail_lines = []
         for c in changes:
-            text = ""
+            price = f"现价 {c.current_price:.2f}" if c.current_price else "现价 —"
+            pct = f" ({c.change_pct:+.1f}%)" if c.change_pct is not None else ""
+            label = c.report_operation_advice
+
             if c.new_no_position_signal == "BUY":
-                text = c.no_position_text
+                parts = []
+                if c.ideal_buy:
+                    parts.append(f"入场: {c.ideal_buy:.2f}")
+                if c.stop_loss:
+                    parts.append(f"止损: {c.stop_loss:.2f}")
+                if c.take_profit:
+                    parts.append(f"目标: {c.take_profit:.2f}")
+                if parts:
+                    detail_lines.append(
+                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
+                        f"{label} | " + " | ".join(parts)
+                    )
+                elif c.no_position_text:
+                    detail_lines.append(
+                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
+                        f"{label} → {c.no_position_text}"
+                    )
+
             elif c.new_has_position_signal == "SELL":
-                text = c.has_position_text
-            if text:
-                price = f"现价 {c.current_price:.2f}" if c.current_price else "现价 —"
-                pct = f" ({c.change_pct:+.1f}%)" if c.change_pct is not None else ""
-                detail_lines.append(
-                    f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                    f"{c.report_operation_advice} → {text}"
-                )
+                parts = []
+                if c.stop_loss:
+                    parts.append(f"止损: {c.stop_loss:.2f}")
+                if c.take_profit:
+                    parts.append(f"目标: {c.take_profit:.2f}")
+                if parts:
+                    detail_lines.append(
+                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
+                        f"{label} | " + " | ".join(parts)
+                    )
+                elif c.has_position_text:
+                    detail_lines.append(
+                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
+                        f"{label} → {c.has_position_text}"
+                    )
+
         if detail_lines:
             lines.append("")
             lines.append("---")

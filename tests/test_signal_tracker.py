@@ -150,5 +150,32 @@ class TestSignalTrackerDiff(unittest.TestCase):
         self.assertEqual(r2["no_position_signal"], "HOLD")
 
 
+class TestSignalTrackerDailyState(unittest.TestCase):
+    """Test daily full-push state tracking."""
+
+    def setUp(self):
+        self.tracker = SignalTracker(db_path=":memory:")
+
+    def tearDown(self):
+        self.tracker.close()
+
+    def test_full_push_not_sent_initially(self):
+        self.assertFalse(self.tracker.is_full_push_sent_today("2026-05-12"))
+
+    def test_mark_and_check_full_push(self):
+        self.tracker.mark_full_push_sent("2026-05-12")
+        self.assertTrue(self.tracker.is_full_push_sent_today("2026-05-12"))
+
+    def test_different_dates_independent(self):
+        self.tracker.mark_full_push_sent("2026-05-11")
+        self.assertFalse(self.tracker.is_full_push_sent_today("2026-05-12"))
+        self.assertTrue(self.tracker.is_full_push_sent_today("2026-05-11"))
+
+    def test_mark_idempotent(self):
+        self.tracker.mark_full_push_sent("2026-05-12")
+        self.tracker.mark_full_push_sent("2026-05-12")  # no error
+        self.assertTrue(self.tracker.is_full_push_sent_today("2026-05-12"))
+
+
 if __name__ == "__main__":
     unittest.main()
