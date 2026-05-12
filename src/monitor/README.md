@@ -13,16 +13,17 @@
 ## 设计要点
 
 - **与 pipeline 完全解耦**：监控模块只读 DB 中的 `AnalysisHistory` 和 `DataFetcherManager.get_realtime_quote()`，不依赖 `StockAnalysisPipeline`
-- **信号源**：优先取报告的 `dashboard.core_conclusion.position_advice.{no_position,has_position}`，缺失时回退到报告顶层 `operation_advice`
-- **状态存储**：使用独立 SQLite 文件 `data/monitor_state.db`（非主库），进程重启后增量推送不受影响的
+- **信号源**：报告的结构化价位（`ideal_buy`/`stop_loss`/`take_profit` Float 列来自 `AnalysisHistory`）作为锚点，结合实时价格自行计算盘中信号；无结构化价位时回退报告顶层 `operation_advice`
+- **状态存储**：使用独立 SQLite 文件 `data/monitor_state.db`（非主库），含两张表——`monitor_signal_state`（信号快照）+ `monitor_daily_state`（每日全量推送记录）
 - **推送规则**：
   - 每日首次运行 → 全量推送，标注"开盘全量推送"（按日期缓存，跨进程重启保持）
-  - 同日后续运行 → 仅信号方向变化时推送（HOLD→BUY、BUY→SELL 等），标注变化箭头
-- **日期缓存**：`monitor_daily_state` 表记录每日全量推送状态，确保进程重启后当日首次仍为全量推送
-- **排序**：BUY 在前，HOLD 在中，SELL 在后
-- **盘中信号计算**：不直接沿用报告 BUY/HOLD/SELL，而是用实时价格对比报告结构化价位（`ideal_buy`/`stop_loss`/`take_profit`）重新生成盘中临时信号：
-  - 空仓：现价≤止损→HOLD，止损<现价≤入场→BUY，入场<现价≤目标→HOLD，现价>目标→SELL
-  - 持仓：现价≤止损→SELL，止损<现价≤目标→HOLD，现价>目标→SELL
+  - 同日后续运行 → 仅盘中信号方向变化时推送，标注变化箭头
+- **日期缓存**：`monitor_daily_state` 表记录每日全量推送状态，只在 `is_full_push and current_signals` 时记录（无基准报告不记录）
+- **盘中信号计算**：不直接沿用报告信号，用实时价格 vs 报告价位生成盘中信号
+  - 空仓：价≤止损→HOLD，止损<价≤入场→BUY，入场<价≤目标→HOLD，价>目标→SELL
+  - 持仓：价≤止损→SELL，止损<价≤目标→HOLD，价>目标→SELL
+- **信号命名区分**：盘中信号用 `可买/等待/止盈/止损`，与分析报告的 `买入/持有/卖出` 明确区分；表头用 `盘中空仓/盘中持仓`
+- **排序**：可买 → 等待 → 止盈/止损（即 BUY → HOLD → SELL）
 - **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市，全休时跳过
 
 ## 已知陷阱
@@ -35,6 +36,7 @@
 
 ## Changelog
 
+- 2026-05-12 — 盘中信号命名区分：可买/等待/止盈/止损（盘中）vs 买入/持有/卖出（报告），表头改为"盘中空仓/盘中持仓"；SELL 根据原因区分止盈/止损显示
 - 2026-05-12 — 新增盘中实时信号计算：不再照搬报告信号，而是用实时价格对比报告结构化价位（入场/止损/目标）重新判断空仓和持仓的 BUY/HOLD/SELL；信号变化检测也基于盘中信号
 - 2026-05-12 — 新增日期缓存：`monitor_daily_state` 表 + 日期感知的 `_is_first_push()`，确保进程重启后当日首次仍为全量推送
 - 2026-05-12 — 新增结构化买卖点展示：读取 DB 中 `ideal_buy`/`stop_loss`/`take_profit` Float 列，替代冗长的 `position_advice` 原文；缺失时自动回退原文

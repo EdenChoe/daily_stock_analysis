@@ -15,6 +15,10 @@
 - 改 `monitor_daily_state` 表结构或 `mark_full_push_sent()` 的调用时机时，注意：只在 `is_full_push and current_signals` 时记录——无基准报告的周期不记录，否则后续周期会错误地跳过全量推送
 - 改 `_format_report()` 的狙击点位展示时，注意 `ideal_buy`/`stop_loss`/`take_profit` 来自 `AnalysisHistory` 的 Float 列（已由 `storage._parse_sniper_value()` 解析），直接读取 `getattr(latest, 'ideal_buy', None)` 即可；不必再从 `raw_result` JSON 重复解析
 - 新增 `MonitorSignal`/`SignalChange` 的 sniper 字段时，必须同步更新：① `SignalExtractor.extract()`（`getattr(result, ...)` ）② `SignalTracker.compute_diff()`（`sig.xxx`）③ `_load_baseline_reports()`（`AnalysisResult` 构造）④ `_format_report()`（展示逻辑）——四条链路各有一份字段赋值，遗漏任一条会导致字段丢失
+- 改 `_compute_intraday_signal()` 的返回值时，**必须返回 BUY/HOLD/SELL 常量而非中文文本**——`compute_diff()` 对比的是信号字符串，返回值混入"买入"会导致与 tracker 中已存储的 "BUY" 不匹配；中文标签只在展示层（`_signal_display()`）做转换
+- 盘中信号命名必须与分析报告信号有明显区分：使用 `可买/等待/止盈/止损`（盘中）vs `买入/持有/卖出`（报告），表头用 `盘中空仓/盘中持仓` 而非 `空仓建议/持仓建议`
+- `_signal_display()` 依赖 `analysis_summary` 中的 reason 字符串来判断 SELL 是止盈还是止损——如果改了 reason 格式但没有同步更新 `_signal_display()` 的关键词匹配，SELL 会 fallback 到通用"离场"
+- 新增 DB 列到 `AnalysisHistory` 时，测试中的 `_make_db_row` mock 必须显式 `row.xxx = kwargs.pop("xxx", None)`——mock.MagicMock 的默认行为是对未定义属性返回新 MagicMock，而非 None，导致 `getattr(latest, 'new_col', None)` 拿到 MagicMock 而非 None
 
 ## 踩坑记录
 
@@ -24,3 +28,6 @@
 - **2026-05-11** — `position_advice.no_position` 返回长句而非关键词："可在1.047（双底支撑）附近轻仓试多，止损1.04下方" 不含"买入"二字 → 根因：Agent 模式报告的 `position_advice` 内容是自然语言指令，非简短信号词 → 正确做法：信号映射使用顶层 `operation_advice` 字段，`position_advice` 原文直接展示不参与信号判断
 - **2026-05-12** — 旧 `_is_first_push()` 逻辑在进程重启后失效：基于"tracker 中是否有任何行"的判断在持久化 DB 中永远返回 False → 根因：原逻辑不感知日期 → 正确做法：新增 `monitor_daily_state` 表，按日期判断是否已推送全量
 - **2026-05-12** — 结构化狙击点位一直在 DB 中但监控从未读取：`AnalysisHistory` 表有 `ideal_buy`/`stop_loss`/`take_profit` 列（`_extract_sniper_points` 在 `save_analysis_history` 时已解析），但 `_load_baseline_reports()` 只读 `raw_result` JSON → 根因：Load 路径未覆盖 DB 的 Float 列 → 正确做法：直接 `getattr(latest, 'ideal_buy', None)` 读取列值，无需解析 JSON
+- **2026-05-12** — `_compute_intraday_signal()` 返回中文信号导致 diff 错乱：`compute_diff()` 对比信号字符串做变化检测，返回值"买入"≠ tracker 中已存的 "BUY"，导致全量标记为变更 → 根因：信号计算层和展示层未分离；展示层用 `_signal_display()` 转换 BUY→可买，但计算层必须始终返回 BUY/HOLD/SELL → 正确做法：`_compute_intraday_signal()` 只返回 BUY/HOLD/SELL，中文标签在 `_format_report()` 调用 `_signal_display()` 时转换
+- **2026-05-12** — 测试 mock 的 `_make_db_row` 未显式设 sniper 列为 None：`getattr(latest, 'ideal_buy', None)` 拿到 `MagicMock` 而非 `None`→ 根因：MagicMock 对未定义属性返回子 mock → 正确做法：mock 工厂函数中显式 `row.ideal_buy = kwargs.pop("ideal_buy", None)`
+- **2026-05-12** — 盘中信号覆盖报告信号后，存量测试的 `test_subsequent_run_*` 全部失败：旧测试在 tracker 中 seed 报告信号（如 BUY），但盘中信号计算覆盖为 HOLD，导致旧断言不匹配 → 根因：测试没有感知信号来源已从"报告原文"变为"实时价格计算" → 正确做法：更新测试用盘中价位设定实价，使计算出的盘中信号与 tracker seed 一致，而非直接 seed 中文信号值
