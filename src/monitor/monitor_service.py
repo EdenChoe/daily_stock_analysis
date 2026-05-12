@@ -178,7 +178,12 @@ class MonitorService:
         return reports
 
     def _build_current_signals(self, baseline: Dict[str, AnalysisResult]) -> Dict[str, MonitorSignal]:
-        """Extract signals from baseline reports, enriching with real-time prices."""
+        """Extract signals from baseline reports, enriching with real-time prices.
+
+        After enrichment, OVERRIDES the no_position_signal and has_position_signal
+        with intraday price-based signals computed from real-time price vs the
+        report's structured levels (ideal_buy / stop_loss / take_profit).
+        """
         signals: Dict[str, MonitorSignal] = {}
         for code, result in baseline.items():
             signal = self.extractor.extract(result)
@@ -196,8 +201,97 @@ class MonitorService:
             except Exception as e:
                 logger.debug("Monitor: real-time quote unavailable for %s: %s", code, e)
 
+            # Compute intraday signals based on real-time price vs report levels
+            if signal.current_price is not None:
+                intraday_no_pos, intraday_has_pos, reason = self._compute_intraday_signal(
+                    current_price=signal.current_price,
+                    report_advice=signal.report_operation_advice,
+                    ideal_buy=signal.ideal_buy,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                )
+                signal.no_position_signal = intraday_no_pos
+                signal.has_position_signal = intraday_has_pos
+                signal.analysis_summary = reason  # reuse field for intraday reason
+            # If no realtime price, keep the report's original signals
+
             signals[code] = signal
         return signals
+
+    @staticmethod
+    def _compute_intraday_signal(
+        current_price: float,
+        report_advice: str,
+        ideal_buy: Optional[float],
+        stop_loss: Optional[float],
+        take_profit: Optional[float],
+    ) -> Tuple[str, str, str]:
+        """Compute intraday signals from real-time price vs report price levels.
+
+        Returns (no_position_signal, has_position_signal, reason_string).
+        Signals use the same BUY/HOLD/SELL constants as _advice_to_signal().
+
+        Rules:
+          No-position (空仓):
+            price <= stop_loss → HOLD (破位，不建议入场)
+            stop_loss < price <= ideal_buy → BUY (在入场区间)
+            ideal_buy < price <= take_profit → HOLD (已过入场点)
+            price > take_profit → SELL (目标已达，勿追)
+
+          Has-position (持仓):
+            price <= stop_loss → SELL (跌破止损)
+            stop_loss < price <= take_profit → HOLD (持有中)
+            price > take_profit → SELL (到达止盈目标)
+        """
+        from src.monitor.signal_extractor import _advice_to_signal
+
+        # Default: fall back to report advice if levels are missing
+        if ideal_buy is None and stop_loss is None and take_profit is None:
+            sig = _advice_to_signal(report_advice)
+            return sig, sig, "无结构化价位，沿用报告信号"
+
+        # Compute no-position signal
+        if stop_loss is not None and current_price <= stop_loss:
+            no_pos = "HOLD"
+            no_reason = f"现价{current_price:.3f}≤止损{stop_loss:.3f}，不入场"
+        elif take_profit is not None and current_price >= take_profit:
+            no_pos = "SELL"
+            no_reason = f"现价{current_price:.3f}≥目标{take_profit:.3f}，勿追"
+        elif ideal_buy is not None and current_price <= ideal_buy:
+            no_pos = "BUY"
+            no_reason = f"现价{current_price:.3f}≤入场{ideal_buy:.3f}，可介入"
+        elif ideal_buy is not None:
+            no_pos = "HOLD"
+            no_reason = f"现价{current_price:.3f}＞入场{ideal_buy:.3f}，已错过理想点位"
+        elif stop_loss is not None and take_profit is not None:
+            # Have stop+target but no ideal_buy — use midpoint heuristic
+            if current_price <= stop_loss:
+                no_pos = "HOLD"
+                no_reason = f"现价{current_price:.3f}≤止损，不入场"
+            elif current_price >= take_profit:
+                no_pos = "SELL"
+                no_reason = f"现价{current_price:.3f}≥目标，勿追"
+            else:
+                no_pos = "HOLD"
+                no_reason = "无入场价位参考"
+        else:
+            no_pos = _advice_to_signal(report_advice)
+            no_reason = "不足以判断"
+
+        # Compute has-position signal
+        if stop_loss is not None and current_price <= stop_loss:
+            has_pos = "SELL"
+            has_reason = f"现价{current_price:.3f}≤止损{stop_loss:.3f}，止损离场"
+        elif take_profit is not None and current_price >= take_profit:
+            has_pos = "SELL"
+            has_reason = f"现价{current_price:.3f}≥目标{take_profit:.3f}，止盈离场"
+        else:
+            has_pos = "HOLD"
+            has_reason = "持有观察"
+
+        # Combine reasons for display
+        reason = f"{no_reason}；{has_reason}"
+        return no_pos, has_pos, reason
 
     # ------------------------------------------------------------------
     # Push
@@ -261,51 +355,38 @@ class MonitorService:
                     f"| {no_pos_change} | {has_pos_change} |"
                 )
 
-        # Append per-stock signal detail
-        # BUY  → structured sniper points (or fallback to raw text)
-        # SELL → structured sniper points (or fallback to raw text)
-        # HOLD → nothing
+        # Append per-stock detail with intraday reasoning
         detail_lines = []
         for c in changes:
             price = f"现价 {c.current_price:.2f}" if c.current_price else "现价 —"
             pct = f" ({c.change_pct:+.1f}%)" if c.change_pct is not None else ""
             label = c.report_operation_advice
 
-            if c.new_no_position_signal == "BUY":
-                parts = []
-                if c.ideal_buy:
-                    parts.append(f"入场: {c.ideal_buy:.2f}")
-                if c.stop_loss:
-                    parts.append(f"止损: {c.stop_loss:.2f}")
-                if c.take_profit:
-                    parts.append(f"目标: {c.take_profit:.2f}")
-                if parts:
-                    detail_lines.append(
-                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                        f"{label} | " + " | ".join(parts)
-                    )
-                elif c.no_position_text:
-                    detail_lines.append(
-                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                        f"{label} → {c.no_position_text}"
-                    )
+            # Build price levels string
+            levels = []
+            if c.ideal_buy:
+                levels.append(f"入场{c.ideal_buy:.2f}")
+            if c.stop_loss:
+                levels.append(f"止损{c.stop_loss:.2f}")
+            if c.take_profit:
+                levels.append(f"目标{c.take_profit:.2f}")
+            levels_str = " | ".join(levels) if levels else ""
 
-            elif c.new_has_position_signal == "SELL":
-                parts = []
-                if c.stop_loss:
-                    parts.append(f"止损: {c.stop_loss:.2f}")
-                if c.take_profit:
-                    parts.append(f"目标: {c.take_profit:.2f}")
-                if parts:
-                    detail_lines.append(
-                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                        f"{label} | " + " | ".join(parts)
-                    )
-                elif c.has_position_text:
-                    detail_lines.append(
-                        f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                        f"{label} → {c.has_position_text}"
-                    )
+            # Intraday signal summary: [空仓:BUY 持仓:HOLD]
+            no_pos = c.new_no_position_signal
+            has_pos = c.new_has_position_signal
+
+            # Reason from analysis_summary (repurposed for intraday reasoning)
+            reason = c.analysis_summary or ""
+
+            detail_lines.append(
+                f"- **{c.name}** ({c.code}) — {price}{pct} | "
+                f"空仓:**{no_pos}**·持仓:**{has_pos}**"
+            )
+            if levels_str:
+                detail_lines.append(f"  报告价位: {levels_str}")
+            if reason:
+                detail_lines.append(f"  {reason}")
 
         if detail_lines:
             lines.append("")

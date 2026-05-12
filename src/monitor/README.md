@@ -20,7 +20,9 @@
   - 同日后续运行 → 仅信号方向变化时推送（HOLD→BUY、BUY→SELL 等），标注变化箭头
 - **日期缓存**：`monitor_daily_state` 表记录每日全量推送状态，确保进程重启后当日首次仍为全量推送
 - **排序**：BUY 在前，HOLD 在中，SELL 在后
-- **买卖点展示**：优先使用结构化狙击点位（`ideal_buy`/`stop_loss`/`take_profit`，来自分析报告 `sniper_points`），格式为 `入场: 1.05 | 止损: 1.04 | 目标: 1.14`；缺失时回退到 `position_advice` 原文
+- **盘中信号计算**：不直接沿用报告 BUY/HOLD/SELL，而是用实时价格对比报告结构化价位（`ideal_buy`/`stop_loss`/`take_profit`）重新生成盘中临时信号：
+  - 空仓：现价≤止损→HOLD，止损<现价≤入场→BUY，入场<现价≤目标→HOLD，现价>目标→SELL
+  - 持仓：现价≤止损→SELL，止损<现价≤目标→HOLD，现价>目标→SELL
 - **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市，全休时跳过
 
 ## 已知陷阱
@@ -33,6 +35,7 @@
 
 ## Changelog
 
+- 2026-05-12 — 新增盘中实时信号计算：不再照搬报告信号，而是用实时价格对比报告结构化价位（入场/止损/目标）重新判断空仓和持仓的 BUY/HOLD/SELL；信号变化检测也基于盘中信号
 - 2026-05-12 — 新增日期缓存：`monitor_daily_state` 表 + 日期感知的 `_is_first_push()`，确保进程重启后当日首次仍为全量推送
 - 2026-05-12 — 新增结构化买卖点展示：读取 DB 中 `ideal_buy`/`stop_loss`/`take_profit` Float 列，替代冗长的 `position_advice` 原文；缺失时自动回退原文
 - 2026-05-11 — 初始实现：SignalExtractor + SignalTracker + MonitorService 三组件，支持开盘全量推送 + 盘中间隔增量推送，排序 BUY 优先，附加买卖点原文

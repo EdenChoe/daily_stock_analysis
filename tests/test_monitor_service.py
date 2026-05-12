@@ -29,6 +29,10 @@ def _make_db_row(code, operation_advice="持有", **kwargs):
     row.sentiment_score = kwargs.pop("sentiment_score", 60)
     row.trend_prediction = kwargs.pop("trend_prediction", "震荡")
     row.operation_advice = operation_advice
+    row.ideal_buy = kwargs.pop("ideal_buy", None)
+    row.secondary_buy = kwargs.pop("secondary_buy", None)
+    row.stop_loss = kwargs.pop("stop_loss", None)
+    row.take_profit = kwargs.pop("take_profit", None)
     # Store current_price and change_pct in raw_result JSON
     raw = {"current_price": kwargs.pop("current_price", None),
            "change_pct": kwargs.pop("change_pct", None)}
@@ -341,16 +345,16 @@ class TestMonitorServiceNotification(unittest.TestCase):
         self.assertIn("目标", report)
         self.assertIn("1750.00", report)
 
-    def test_no_sniper_points_shows_raw_position_advice(self):
+    def test_no_sniper_points_shows_price_reason(self):
         changes = [
             SignalChange(
                 code="600519", name="茅台",
                 old_no_position_signal=None, new_no_position_signal="BUY",
                 old_has_position_signal=None, new_has_position_signal="HOLD",
                 current_price=1680.0, change_pct=1.2,
-                ideal_buy=None, stop_loss=None, take_profit=None,
-                no_position_text="可在1650附近轻仓试多",
+                ideal_buy=1650.0, stop_loss=1620.0, take_profit=None,
                 report_operation_advice="买入",
+                analysis_summary="现价1680.000＞入场1650.000，已错过理想点位；持有观察",
             ),
         ]
         svc = self._make_service()
@@ -358,7 +362,8 @@ class TestMonitorServiceNotification(unittest.TestCase):
 
         self.mock_notifier.send.assert_called_once()
         report = self.mock_notifier.send.call_args[0][0]
-        self.assertIn("轻仓试多", report)
+        self.assertIn("已错过理想点位", report)
+        self.assertIn("入场1650.00", report)
 
 
 if __name__ == "__main__":

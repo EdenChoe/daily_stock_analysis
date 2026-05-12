@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [新功能] 盘中实时信号计算：监控不再照搬报告 BUY/HOLD/SELL，而是用实时价格对比报告结构化价位（入场/止损/目标）重新判断盘中信号——空仓（止损<价≤入场→BUY，入场<价≤目标→HOLD，价>目标→SELL）、持仓（价≤止损→SELL，止损<价≤目标→HOLD，价>目标→SELL）；信号变化检测也基于盘中信号
 - [新功能] 盘中买卖信号监测结构化买卖点：读取 `AnalysisHistory` 已有的 `ideal_buy`/`stop_loss`/`take_profit` Float 列，通知中展示 `入场: 1.05 | 止损: 1.04 | 目标: 1.14` 替代冗长原文；缺失时自动回退 `position_advice` 原文
 - [改进] 监测服务日期缓存：新增 `monitor_daily_state` 表按日追踪全量推送状态，确保进程重启后当日首轮仍为全量推送（之前仅依赖 tracker 行存在性判断，重启后错误地跳为增量模式）
 - [新功能] 盘中买卖信号监测：新增 `src/monitor/` 模块（SignalExtractor + SignalTracker + MonitorService），开盘时段每 N 分钟拉实时行情与上一交易日报告比对，仅在信号方向变化时推送通知；支持全量推送（开盘）和增量推送（盘中间隔），邮件/企微/飞书等全渠道覆盖
