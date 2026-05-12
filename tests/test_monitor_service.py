@@ -287,6 +287,8 @@ class TestMonitorServiceNotification(unittest.TestCase):
         call_args = self.mock_notifier.send.call_args
         report = call_args[0][0]
         self.assertIn("开盘全量推送", report)
+        self.assertIn("盘中空仓", report)
+        self.assertIn("盘中持仓", report)
 
     def test_diff_push_calls_notifier(self):
         changes = [
@@ -304,7 +306,7 @@ class TestMonitorServiceNotification(unittest.TestCase):
         call_args = self.mock_notifier.send.call_args
         report = call_args[0][0]
         self.assertIn("信号变化", report)
-        self.assertIn("HOLD → BUY", report)
+        self.assertIn("→ 可买", report)
 
     def test_no_push_when_no_changes(self):
         svc = self._make_service()

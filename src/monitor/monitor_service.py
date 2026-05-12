@@ -326,15 +326,18 @@ class MonitorService:
                 "",
                 f"> 监控 {len(changes)} 只标的 | 基于上一交易日收盘后最新分析报告",
                 "",
-                "| 标的 | 代码 | 现价 | 涨跌 | 空仓建议 | 持仓建议 |",
+                "| 标的 | 代码 | 现价 | 涨跌 | 盘中空仓 | 盘中持仓 |",
                 "|------|------|------|------|----------|----------|",
             ]
             for c in changes:
                 price = f"{c.current_price:.2f}" if c.current_price else "—"
                 pct = f"{c.change_pct:+.1f}%" if c.change_pct is not None else "—"
+                reason = c.analysis_summary or ""
+                no_disp = self._signal_display(c.new_no_position_signal, reason)
+                has_disp = self._signal_display(c.new_has_position_signal, reason)
                 lines.append(
                     f"| {c.name} | {c.code} | {price} | {pct} "
-                    f"| {c.new_no_position_signal} | {c.new_has_position_signal} |"
+                    f"| {no_disp} | {has_disp} |"
                 )
         else:
             lines = [
@@ -342,14 +345,19 @@ class MonitorService:
                 "",
                 f"> {len(changes)} 只标的信号发生变化",
                 "",
-                "| 标的 | 代码 | 现价 | 涨跌 | 空仓 | 持仓 |",
-                "|------|------|------|------|------|------|",
+                "| 标的 | 代码 | 现价 | 涨跌 | 盘中空仓 | 盘中持仓 |",
+                "|------|------|------|------|----------|----------|",
             ]
             for c in changes:
                 price = f"{c.current_price:.2f}" if c.current_price else "—"
                 pct = f"{c.change_pct:+.1f}%" if c.change_pct is not None else "—"
-                no_pos_change = self._arrow(c.old_no_position_signal, c.new_no_position_signal)
-                has_pos_change = self._arrow(c.old_has_position_signal, c.new_has_position_signal)
+                reason = c.analysis_summary or ""
+                old_no_disp = self._signal_display(c.old_no_position_signal or "", reason)
+                new_no_disp = self._signal_display(c.new_no_position_signal, reason)
+                old_has_disp = self._signal_display(c.old_has_position_signal or "", reason)
+                new_has_disp = self._signal_display(c.new_has_position_signal, reason)
+                no_pos_change = self._arrow(old_no_disp, new_no_disp)
+                has_pos_change = self._arrow(old_has_disp, new_has_disp)
                 lines.append(
                     f"| {c.name} | {c.code} | {price} | {pct} "
                     f"| {no_pos_change} | {has_pos_change} |"
@@ -372,16 +380,14 @@ class MonitorService:
                 levels.append(f"目标{c.take_profit:.2f}")
             levels_str = " | ".join(levels) if levels else ""
 
-            # Intraday signal summary: [空仓:BUY 持仓:HOLD]
-            no_pos = c.new_no_position_signal
-            has_pos = c.new_has_position_signal
-
-            # Reason from analysis_summary (repurposed for intraday reasoning)
+            # Intraday signal labels
             reason = c.analysis_summary or ""
+            no_disp = self._signal_display(c.new_no_position_signal, reason)
+            has_disp = self._signal_display(c.new_has_position_signal, reason)
 
             detail_lines.append(
                 f"- **{c.name}** ({c.code}) — {price}{pct} | "
-                f"空仓:**{no_pos}**·持仓:**{has_pos}**"
+                f"空仓:**{no_disp}**·持仓:**{has_disp}**"
             )
             if levels_str:
                 detail_lines.append(f"  报告价位: {levels_str}")
@@ -397,6 +403,19 @@ class MonitorService:
         lines.append("")
 
         return "\n".join(lines)
+
+    # Intraday signal display labels — deliberately different from report's 买入/持有/卖出
+    _SIGNAL_LABEL = {"BUY": "可买", "HOLD": "等待", "SELL": "离场"}
+
+    @staticmethod
+    def _signal_display(signal: str, reason: str) -> str:
+        """Map BUY/HOLD/SELL to intraday-specific Chinese label."""
+        if signal == "SELL":
+            if "止盈" in reason:
+                return "止盈"
+            if "止损" in reason:
+                return "止损"
+        return MonitorService._SIGNAL_LABEL.get(signal, signal)
 
     @staticmethod
     def _arrow(old: Optional[str], new: str) -> str:
