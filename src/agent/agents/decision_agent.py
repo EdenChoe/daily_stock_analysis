@@ -16,7 +16,7 @@ from typing import List, Optional
 
 from src.agent.agents.base_agent import BaseAgent
 from src.agent.protocols import AgentContext, AgentOpinion, normalize_decision_signal
-from src.report_language import normalize_report_language
+from src.report_language import normalize_report_language, smart_truncate
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +87,9 @@ valuation indicators — valuation tells you IF to buy, not WHERE.
 ## Character Limits (hard constraints — enforced by post-processing truncation)
 - ``analysis_summary``: ≤ 400 characters. Condense the key reasoning into a focused \
 paragraph. For ETFs, briefly weave in the index valuation signal.
-- ``core_conclusion.one_sentence``: ≤ 50 characters. One ultra-short verdict — the core \
-decision in a single glanceable phrase. Example: "多头趋势确立，回踩MA5可介入" (not a full analysis).
+- ``core_conclusion.one_sentence``: ≤ 80 characters. One concise verdict — the core \
+decision and key reason in a single phrase. Example: "多头趋势确立，回踩MA5可介入" or \
+"PB深度低估叠加量突破，短线看多".
 - ``key_points``: ≤ 3 bullet points, each ≤ 60 characters.
 - ``risk_warning``: ≤ 150 characters.
 
@@ -215,21 +216,22 @@ new decision_type values.
 
         dashboard = parse_dashboard_json(raw_text)
         if dashboard:
-            # Enforce character limits via post-processing truncation
+            # Enforce character limits via smart truncation at punctuation boundaries
             core_raw = dashboard.get("core_conclusion", {})
             core = core_raw if isinstance(core_raw, dict) else {}
             if core.get("one_sentence"):
                 orig_len = len(core["one_sentence"])
-                if orig_len > 100:
-                    core["one_sentence"] = core["one_sentence"][:97] + "..."
-                    logger.warning("[DecisionAgent] one_sentence truncated %d → 100 chars", orig_len)
-            if dashboard.get("analysis_summary") and len(dashboard["analysis_summary"]) > 400:
-                dashboard["analysis_summary"] = dashboard["analysis_summary"][:397] + "..."
-            if dashboard.get("risk_warning") and len(dashboard["risk_warning"]) > 150:
-                dashboard["risk_warning"] = dashboard["risk_warning"][:147] + "..."
+                truncated = smart_truncate(core["one_sentence"], 120)
+                if len(truncated) < orig_len:
+                    logger.warning("[DecisionAgent] one_sentence truncated %d → %d chars", orig_len, len(truncated))
+                core["one_sentence"] = truncated
+            if dashboard.get("analysis_summary"):
+                dashboard["analysis_summary"] = smart_truncate(dashboard["analysis_summary"], 400)
+            if dashboard.get("risk_warning"):
+                dashboard["risk_warning"] = smart_truncate(dashboard["risk_warning"], 150)
             for i, kp in enumerate(dashboard.get("key_points", []) or []):
                 if len(kp) > 60:
-                    dashboard["key_points"][i] = kp[:57] + "..."
+                    dashboard["key_points"][i] = smart_truncate(kp, 60)
 
             dashboard["decision_type"] = normalize_decision_signal(
                 dashboard.get("decision_type", "hold")

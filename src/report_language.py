@@ -555,3 +555,32 @@ def get_sentiment_label(score: int, language: Optional[str]) -> str:
     if score >= 20:
         return "悲观"
     return "极度悲观"
+
+
+# --- Smart text truncation ---
+
+_PUNCT = set("，。、；：！？,.:;!?…—")
+
+
+def smart_truncate(text: str, limit: int, ellipsis: str = "…") -> str:
+    """Truncate *text* to *limit* chars, breaking at a sentence-level punctuation
+    boundary when possible so the result reads naturally instead of mid-word.
+
+    If the last char before truncation is a punctuation in ``_PUNCT``, the
+    ellipsis replaces it; otherwise ellipsis is appended.
+    """
+    if not text:
+        return ""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    # Find the best break point: scan backwards from `limit` for a punct
+    cut = limit - len(ellipsis)
+    if cut < 1:
+        cut = 1
+    best = cut
+    for i in range(cut, max(cut - 20, 0), -1):
+        if text[i] in _PUNCT:
+            best = i
+            break
+    return text[:best].rstrip("，。、；：！？,.:;!?— ") + ellipsis

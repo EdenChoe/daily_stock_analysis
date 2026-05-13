@@ -24,7 +24,8 @@
   - 持仓：价≤止损→SELL，止损<价≤目标→HOLD，价>目标→SELL
 - **信号命名区分**：盘中信号用 `可买/等待/止盈/止损`，与分析报告的 `买入/持有/卖出` 明确区分；表头用 `盘中空仓/盘中持仓`
 - **排序**：可买 → 等待 → 止盈/止损（即 BUY → HOLD → SELL）
-- **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市，全休时跳过
+- **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市；通过 `is_market_session_ended()` 判断所有监控标的市场是否已收盘；通过 `get_market_session_status()` 判断当前是否在交易时段。休市期休眠等待，下一交易时段自动恢复——循环永不主动退出；交易时段外不计算不推送
+- **启动方式**：仅通过 `python main.py --monitor` 启动，`MONITOR_ENABLED` 已移除，`MONITOR_STOCK_LIST` 仅配置监控列表不自动激活
 
 ## 已知陷阱
 
@@ -36,6 +37,9 @@
 
 ## Changelog
 
+- 2026-05-13 — 移除 `MONITOR_ENABLED` 配置项和自动启用逻辑；监控模式仅通过 `--monitor` CLI 参数激活；`run_once()` 新增 `get_market_session_status()` 检查，非交易时段不计算不推送
+- 2026-05-12 — `run_loop()` 改为常驻守护循环：休市/非交易日时 `sleep` + `continue` 替代 `break`，永不主动退出，下一交易时段自动恢复；导入 `get_market_session_status` 支持按市场时段判断活跃状态
+- 2026-05-12 — 收盘停止修复：`run_loop()` 新增 `is_market_session_ended()` 检查，所有监控标的市场均已收盘后主动退出循环，不再空跑至午夜；`trading_calendar.py` 新增 `MARKET_SESSIONS` / `is_market_session_ended()` / `get_market_session_status()`
 - 2026-05-12 — 盘中信号命名区分：可买/等待/止盈/止损（盘中）vs 买入/持有/卖出（报告），表头改为"盘中空仓/盘中持仓"；SELL 根据原因区分止盈/止损显示
 - 2026-05-12 — 新增盘中实时信号计算：不再照搬报告信号，而是用实时价格对比报告结构化价位（入场/止损/目标）重新判断空仓和持仓的 BUY/HOLD/SELL；信号变化检测也基于盘中信号
 - 2026-05-12 — 新增日期缓存：`monitor_daily_state` 表 + 日期感知的 `_is_first_push()`，确保进程重启后当日首次仍为全量推送

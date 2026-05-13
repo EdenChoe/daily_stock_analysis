@@ -15,7 +15,7 @@
 | `market_review.py` | 大盘回顾生成 |
 | `market_strategy.py` | 市场策略配置 |
 | `debug_report.py` | 调试报告生成器（供 debug_valuation.py 使用） |
-| `trading_calendar.py` | 交易日历：判断交易日、市场开盘状态 |
+| `trading_calendar.py` | 交易日历：判断交易日、市场开盘状态、交易时段检测与收盘判断 (`is_market_session_ended`, `get_market_session_status`) |
 | `config_manager.py` | 配置管理器 |
 | `config_registry.py` | 配置注册表 |
 
@@ -45,6 +45,7 @@ extract_signals(df, context=None) -> List[SignalResult]
 
 ## Changelog
 
+- 2026-05-12 — trading_calendar.py: 新增 `MARKET_SESSIONS` 交易时段定义 + `is_market_session_ended()` / `get_market_session_status()` 函数；盘中监控使用这些函数判断交易时段，休市期休眠而非退出
 - 2026-05-10 — pipeline.py: 成交量不可靠时 `analyze_stock` 不再返回 `None`，改为返回 `AnalysisResult(success=False)` 携带失败原因；`run()` 新增 `failed_items` 收集，在通知报告中追加「分析失败标的」段落列出失败代码、名称、原因
 - 2026-05-09 — pipeline.py: `_agent_result_to_analysis_result()` 新增 `result.risk_warning` 字段传播，Agent 模式报告不再丢失风控覆盖警告
 - 2026-05-08 — pipeline.py `_agent_result_to_analysis_result` 新增 `fundamental_context` 参数，构建 `market_snapshot` 供 Agent 模式报告使用

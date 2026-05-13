@@ -1,7 +1,21 @@
 {% from '_macros.j2' import market_snapshot with context %}
 # 🎯 {{ report_date }} {{ labels.dashboard_title }}
 
-> {{ labels.analyzed_prefix }} **{{ results|length }}** {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}
+> {{ labels.analyzed_prefix }} **{{ total_count }}** {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}{% if failed_items %} | ⚠️失败:{{ failed_items|length }}{% endif %}
+
+{% if failed_items %}
+## ⚠️ 分析失败标的
+
+> 以下 **{{ failed_items|length }}** 只标的本轮分析未成功完成：
+
+| 标的 | 代码 | 失败原因 |
+|------|------|----------|
+{% for item in failed_items %}
+| {{ item.name or item.code or '?' }} | {{ item.code or '?' }} | {{ item.error_message or '未知错误'[:117] + '...' if (item.error_message or '未知错误')|length > 120 else item.error_message or '未知错误' }} |
+{% endfor %}
+
+---
+{% endif %}
 
 ## 📊 {{ labels.summary_heading }}
 

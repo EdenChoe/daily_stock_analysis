@@ -23,6 +23,7 @@ from src.report_language import (
     localize_operation_advice,
     localize_trend_prediction,
     normalize_report_language,
+    smart_truncate,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def render(
     report_date: Optional[str] = None,
     summary_only: bool = False,
     extra_context: Optional[Dict[str, Any]] = None,
+    failed_items: Optional[List[AnalysisResult]] = None,
 ) -> Optional[str]:
     """
     Render report using Jinja2 template.
@@ -146,6 +148,8 @@ def render(
         "buy_count": buy_count,
         "sell_count": sell_count,
         "hold_count": hold_count,
+        "failed_items": failed_items or [],
+        "total_count": len(results) + len(failed_items or []),
         "labels": labels,
         "report_language": report_language,
         "escape_md": _escape_md,
@@ -167,6 +171,7 @@ def render(
             loader=FileSystemLoader(str(templates_dir)),
             autoescape=select_autoescape(default=False),
         )
+        env.globals["smart_truncate"] = smart_truncate
         template = env.get_template(template_name)
         return template.render(**context)
     except Exception as e:

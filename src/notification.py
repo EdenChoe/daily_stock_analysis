@@ -30,6 +30,7 @@ from src.report_language import (
     localize_operation_advice,
     localize_trend_prediction,
     normalize_report_language,
+    smart_truncate,
 )
 from bot.models import BotMessage
 from src.utils.data_processing import normalize_model_used
@@ -241,12 +242,13 @@ class NotificationService(
         results: List[AnalysisResult],
         report_type: Any,
         report_date: Optional[str] = None,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> str:
         """Generate the aggregate report content used by merge/save/push paths."""
         normalized_type = self._normalize_report_type(report_type)
         if normalized_type == ReportType.BRIEF:
-            return self.generate_brief_report(results, report_date=report_date)
-        return self.generate_dashboard_report(results, report_date=report_date)
+            return self.generate_brief_report(results, report_date=report_date, failed_items=failed_items)
+        return self.generate_dashboard_report(results, report_date=report_date, failed_items=failed_items)
 
     def _collect_models_used(self, results: List[AnalysisResult]) -> List[str]:
         models: List[str] = []
@@ -774,7 +776,8 @@ class NotificationService(
     def generate_dashboard_report(
         self,
         results: List[AnalysisResult],
-        report_date: Optional[str] = None
+        report_date: Optional[str] = None,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> str:
         """
         生成决策仪表盘格式的日报（详细版）
@@ -784,6 +787,7 @@ class NotificationService(
         Args:
             results: 分析结果列表
             report_date: 报告日期（默认今天）
+            failed_items: 分析失败的标的列表，置于报告开头
 
         Returns:
             Markdown 格式的决策仪表盘日报
@@ -808,6 +812,7 @@ class NotificationService(
                     **self._get_history_compare_context(results),
                     "report_language": report_language,
                 },
+                failed_items=failed_items,
             )
             if out:
                 return out
@@ -826,10 +831,34 @@ class NotificationService(
         report_lines = [
             f"# 🎯 {report_date} {labels['dashboard_title']}",
             "",
-            f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit']} | "
-            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
-            "",
         ]
+
+        # 统计行：包含总数和失败数
+        total_count = len(results) + len(failed_items or [])
+        stats_line = f"> {labels['analyzed_prefix']} **{total_count}** {labels['stock_unit']}"
+        if results:
+            stats_line += f" | 🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}"
+        if failed_items:
+            stats_line += f" | ⚠️失败:{len(failed_items)}"
+        report_lines.append(stats_line)
+        report_lines.append("")
+
+        # === 失败标的提示（紧跟统计行） ===
+        if failed_items:
+            report_lines.append(f"## ⚠️ 分析失败标的")
+            report_lines.append("")
+            report_lines.append(f"> 以下 **{len(failed_items)}** 只标的本轮分析未成功完成：")
+            report_lines.append("")
+            report_lines.append("| 标的 | 代码 | 失败原因 |")
+            report_lines.append("|------|------|----------|")
+            for item in failed_items:
+                name = (item.name or item.code or "?")
+                code = item.code or "?"
+                reason = item.error_message or "未知错误"
+                if len(reason) > 120:
+                    reason = reason[:117] + "..."
+                report_lines.append(f"| {name} | {code} | {reason} |")
+            report_lines.extend(["", "---", ""])
 
         # === 新增：分析结果摘要 (Issue #112) ===
         if results:
@@ -1115,7 +1144,7 @@ class NotificationService(
         
         return "\n".join(report_lines)
     
-    def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
+    def generate_wechat_dashboard(self, results: List[AnalysisResult], failed_items: Optional[List[AnalysisResult]] = None) -> str:
         """
         生成企业微信决策仪表盘精简版（控制在4000字符内）
         
@@ -1123,6 +1152,7 @@ class NotificationService(
         
         Args:
             results: 分析结果列表
+            failed_items: 分析失败的标的列表
             
         Returns:
             精简版决策仪表盘
@@ -1138,6 +1168,7 @@ class NotificationService(
                 report_date=datetime.now().strftime('%Y-%m-%d'),
                 summary_only=self._report_summary_only,
                 extra_context={"report_language": report_language},
+                failed_items=failed_items,
             )
             if out:
                 return out
@@ -1155,10 +1186,23 @@ class NotificationService(
         lines = [
             f"## 🎯 {report_date} {labels['dashboard_title']}",
             "",
-            f"> {len(results)} {labels['stock_unit']} | "
-            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
-            "",
         ]
+        total_count = len(results) + len(failed_items or [])
+        stats_line = f"> {total_count} {labels['stock_unit']} | 🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}"
+        if failed_items:
+            stats_line += f" | ⚠️失败:{len(failed_items)}"
+        lines.append(stats_line)
+        lines.append("")
+        # 失败标的提示
+        if failed_items:
+            for item in failed_items:
+                name = (item.name or item.code or "?")
+                code = item.code or "?"
+                reason = item.error_message or "未知错误"
+                if len(reason) > 80:
+                    reason = reason[:77] + "..."
+                lines.append(f"⚠️ **{name}({code})**: {reason}")
+            lines.extend(["", "---", ""])
         
         # Issue #262: summary_only 时仅输出摘要列表
         if self._report_summary_only:
@@ -1191,7 +1235,7 @@ class NotificationService(
                 # 核心决策（一句话）
                 one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
                 if one_sentence:
-                    lines.append(f"📌 **{one_sentence if len(one_sentence) <= 100 else one_sentence[:97] + '...'}**")
+                    lines.append(f"📌 **{smart_truncate(str(one_sentence), 120)}**")
                     lines.append("")
                 
                 # 重要信息区（舆情+基本面）
@@ -1359,6 +1403,7 @@ class NotificationService(
         self,
         results: List[AnalysisResult],
         report_date: Optional[str] = None,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> str:
         """
         Generate brief report (3-5 sentences per stock) for mobile/push.
@@ -1366,6 +1411,7 @@ class NotificationService(
         Args:
             results: Analysis results list (use [result] for single stock).
             report_date: Report date (default: today).
+            failed_items: 分析失败的标的列表，置于报告开头
 
         Returns:
             Brief markdown content.
@@ -1383,6 +1429,7 @@ class NotificationService(
                 report_date=report_date,
                 summary_only=False,
                 extra_context={"report_language": report_language},
+                failed_items=failed_items,
             )
             if out:
                 return out
@@ -1396,9 +1443,24 @@ class NotificationService(
         lines = [
             f"# {report_date} {labels['brief_title']}",
             "",
-            f"> {len(results)} {labels['stock_unit_compact']} | 🟢{buy_count} 🟡{hold_count} 🔴{sell_count}",
-            "",
         ]
+        # 统计行：包含总数和失败数
+        total_count = len(results) + len(failed_items or [])
+        stats_line = f"> {total_count} {labels['stock_unit_compact']} | 🟢{buy_count} 🟡{hold_count} 🔴{sell_count}"
+        if failed_items:
+            stats_line += f" | ⚠️失败:{len(failed_items)}"
+        lines.append(stats_line)
+        lines.append("")
+        # 失败标的提示
+        if failed_items:
+            for item in failed_items:
+                name = (item.name or item.code or "?")
+                code = item.code or "?"
+                reason = item.error_message or "未知错误"
+                if len(reason) > 80:
+                    reason = reason[:77] + "..."
+                lines.append(f"⚠️ **{name}({code})**: {reason}")
+            lines.extend(["", "---", ""])
         for r in sorted_results:
             _, emoji, _ = self._get_signal_level(r)
             name = self._get_display_name(r, report_language)

@@ -11,6 +11,8 @@
 - 改 `monitor_state.db` 表结构时，必须同步更新 `DDL` 常量——SignalTracker 使用独立 sqlite3 连接，不走 SQLAlchemy 自动迁移
 - 改买卖点原文展示逻辑（`_format_report()` 中 `no_position_text`/`has_position_text`）时，注意原文可能长达 80+ 字，邮件/企微消息有长度限制
 - 改 `run_loop()` 的休眠逻辑时，注意 `_sleep_to_next_check()` 使用对齐到 `:00/:30` 的语义，而非"sleep N 分钟"
+- 改 `run_loop()` 退出条件时，注意 `run_loop()` 是常驻守护循环，**永不主动 exit**：非交易日或所有市场收盘后通过 `sleep` + `continue` 休眠等待，下一交易时段自动恢复。修改时必须保持 `while True` 不添加任何 `break` 退出路径，仅通过 `continue` 跳过计算周期
+- 改 `run_once()` 市场时段检查时，注意现在有双重检查：① `get_open_markets_today()` 判断日历日是否为交易日 ② `get_market_session_status()` 判断当前是否在交易时段。非交易时段 `run_once()` 直接返回 `([], False)` 不计算不推送——开盘前和收盘后不会误推
 - 新增配置项（如 `MONITOR_*`）时，必须同步更新 `src/config.py` 的 dataclass 字段、`from_env()` 解析、`.env.example`
 - 改 `monitor_daily_state` 表结构或 `mark_full_push_sent()` 的调用时机时，注意：只在 `is_full_push and current_signals` 时记录——无基准报告的周期不记录，否则后续周期会错误地跳过全量推送
 - 改 `_format_report()` 的狙击点位展示时，注意 `ideal_buy`/`stop_loss`/`take_profit` 来自 `AnalysisHistory` 的 Float 列（已由 `storage._parse_sniper_value()` 解析），直接读取 `getattr(latest, 'ideal_buy', None)` 即可；不必再从 `raw_result` JSON 重复解析
@@ -30,4 +32,7 @@
 - **2026-05-12** — 结构化狙击点位一直在 DB 中但监控从未读取：`AnalysisHistory` 表有 `ideal_buy`/`stop_loss`/`take_profit` 列（`_extract_sniper_points` 在 `save_analysis_history` 时已解析），但 `_load_baseline_reports()` 只读 `raw_result` JSON → 根因：Load 路径未覆盖 DB 的 Float 列 → 正确做法：直接 `getattr(latest, 'ideal_buy', None)` 读取列值，无需解析 JSON
 - **2026-05-12** — `_compute_intraday_signal()` 返回中文信号导致 diff 错乱：`compute_diff()` 对比信号字符串做变化检测，返回值"买入"≠ tracker 中已存的 "BUY"，导致全量标记为变更 → 根因：信号计算层和展示层未分离；展示层用 `_signal_display()` 转换 BUY→可买，但计算层必须始终返回 BUY/HOLD/SELL → 正确做法：`_compute_intraday_signal()` 只返回 BUY/HOLD/SELL，中文标签在 `_format_report()` 调用 `_signal_display()` 时转换
 - **2026-05-12** — 测试 mock 的 `_make_db_row` 未显式设 sniper 列为 None：`getattr(latest, 'ideal_buy', None)` 拿到 `MagicMock` 而非 `None`→ 根因：MagicMock 对未定义属性返回子 mock → 正确做法：mock 工厂函数中显式 `row.ideal_buy = kwargs.pop("ideal_buy", None)`
+- **2026-05-13** — `MONITOR_ENABLED` 配置项已移除：监控模式仅通过 `python main.py --monitor` CLI 参数激活；`MONITOR_STOCK_LIST` 仍用于配置监控列表，但不自动激活监控模式；`.env` 中的 `MONITOR_ENABLED=true` 已无效应删除
+- **2026-05-12** — `run_loop()` 休市后行为修正（两轮迭代）：初版用 `break` 退出，导致 `--monitor` 作为守护进程时休市即终止 → 二版改为 `sleep` + `continue`，常驻守护循环永不退出；但开盘前（如 8:00 AM）仍会执行 `run_once()` 推送 → 三版：`run_once()` 新增 `get_market_session_status()` 检查，非交易时段跳过计算和推送
+- **2026-05-12** — `MONITOR_STOCK_LIST` 自动启用监控导致 `python main.py` 不发分析邮件：设置 `MONITOR_STOCK_LIST` 后自动 `monitor_enabled=True`，`main()` 进入监控模式直接 `return 0`，跳过正常分析流程 → 根因：监控模式优先级高于正常分析 → 修复：去掉自动启用逻辑，`--monitor` 仅由 CLI 参数激活
 - **2026-05-12** — 盘中信号覆盖报告信号后，存量测试的 `test_subsequent_run_*` 全部失败：旧测试在 tracker 中 seed 报告信号（如 BUY），但盘中信号计算覆盖为 HOLD，导致旧断言不匹配 → 根因：测试没有感知信号来源已从"报告原文"变为"实时价格计算" → 正确做法：更新测试用盘中价位设定实价，使计算出的盘中信号与 tracker seed 一致，而非直接 seed 中文信号值

@@ -289,7 +289,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         '--monitor',
         action='store_true',
-        help='启用盘中买卖点监测模式（每30分钟检查信号变化）'
+        help='启用盘中买卖点监测模式（常驻守护，仅在交易时段计算推送，须显式指定）'
     )
 
     parser.add_argument(
@@ -708,22 +708,182 @@ def start_bot_stream_clients(config: Config) -> None:
             logger.error(f"[Main] Failed to start Feishu Stream client: {exc}")
 
 
+def _check_missing_analysis_reports(
+    monitor_codes: List[str],
+    db,
+) -> List[str]:
+    """Identify monitored stocks that lack a recent analysis report.
+
+    A report is "recent" if created on or after the effective trading date
+    for that stock's market. Stocks whose markets are closed today are
+    excluded from the check (their reports aren needed for intraday monitoring
+    until the market opens). If no monitored market is open today, the
+    entire check is skipped (the monitor loop sleeps/retries anyway).
+
+    Returns:
+        List of stock codes missing a recent report.
+    """
+    from src.core.trading_calendar import (
+        get_market_for_stock,
+        get_effective_trading_date,
+        get_open_markets_today,
+    )
+
+    open_markets = get_open_markets_today()
+
+    # Determine which markets our monitored stocks belong to
+    monitored_markets = set()
+    for code in monitor_codes:
+        m = get_market_for_stock(code)
+        if m is not None:
+            monitored_markets.add(m)
+
+    # Optimization: if none of the monitored markets are open today, skip
+    if monitored_markets and not monitored_markets.intersection(open_markets):
+        logger.info(
+            "Pre-monitor check: no monitored market open today (%s), "
+            "skipping analysis pre-check",
+            monitored_markets,
+        )
+        return []
+
+    missing_codes = []
+    for code in monitor_codes:
+        market = get_market_for_stock(code)
+        # Only check stocks whose market is open today (or market is unknown = fail-open)
+        if market is not None and market not in open_markets:
+            logger.debug(
+                "Pre-monitor check: skipping %s (market %s closed today)",
+                code, market,
+            )
+            continue
+
+        effective_date = get_effective_trading_date(market)
+        try:
+            _, total = db.get_analysis_history_paginated(
+                code=code,
+                start_date=effective_date,
+                limit=1,
+            )
+        except Exception as e:
+            logger.warning(
+                "Pre-monitor check: DB error checking %s, treating as missing: %s",
+                code, e,
+            )
+            total = 0
+
+        if total == 0:
+            logger.info(
+                "Pre-monitor check: %s has no analysis report since %s",
+                code, effective_date,
+            )
+            missing_codes.append(code)
+        else:
+            logger.debug(
+                "Pre-monitor check: %s has recent report (effective date %s)",
+                code, effective_date,
+            )
+
+    if not missing_codes:
+        logger.info(
+            "Pre-monitor check: all monitored stocks have recent reports",
+        )
+    else:
+        logger.info(
+            "Pre-monitor check: %d of %d stocks lack recent reports: %s",
+            len(missing_codes), len(monitor_codes),
+            ", ".join(missing_codes),
+        )
+
+    return missing_codes
+
+
+def _run_pre_monitor_analysis(
+    missing_codes: List[str],
+    config: Config,
+) -> None:
+    """Run analysis for stocks that lack recent reports before starting monitor.
+
+    This is a startup-only orchestration step. Analysis results are saved
+    to DB for the monitor to use as baseline, but no notifications are sent
+    (the monitor will handle pushing once it starts). Failures are logged
+    but do not prevent the monitor from starting.
+    """
+    if not missing_codes:
+        return
+
+    from src.core.pipeline import StockAnalysisPipeline
+
+    logger.info(
+        "Pre-monitor: running analysis for %d stocks: %s",
+        len(missing_codes), ", ".join(missing_codes),
+    )
+
+    try:
+        pipeline = StockAnalysisPipeline(
+            config=config,
+            max_workers=2,
+        )
+        results = pipeline.run(
+            stock_codes=missing_codes,
+            send_notification=False,
+        )
+
+        success_count = len(results) if results else 0
+        fail_count = len(pipeline.failed_items) if pipeline.failed_items else 0
+
+        logger.info(
+            "Pre-monitor analysis completed: %d succeeded, %d failed",
+            success_count, fail_count,
+        )
+
+        if pipeline.failed_items:
+            for item in pipeline.failed_items:
+                logger.warning(
+                    "Pre-monitor: %s (%s) analysis failed: %s",
+                    item.code, item.name, getattr(item, 'error_message', 'unknown'),
+                )
+
+    except Exception as e:
+        logger.error(
+            "Pre-monitor analysis failed entirely: %s. "
+            "Monitor will start anyway; missing stocks will be skipped.",
+            e,
+        )
+
+
 def run_monitor_mode(config: Config, monitor_codes: List[str]) -> None:
-    """Run the intraday buy/sell signal monitor."""
+    """Run the intraday buy/sell signal monitor as a persistent daemon.
+
+    Only activated via `--monitor` CLI flag. Before entering the monitor loop,
+    checks whether all monitored stocks have recent analysis reports and
+    runs analysis for any missing ones. Then enters the persistent monitor
+    loop that sleeps outside trading sessions and only computes/pushes
+    during active sessions.
+    """
     logger.info("===== 盘中信号监测模式 =====")
     logger.info("监控列表: %s", ", ".join(monitor_codes))
     logger.info("检查间隔: %d 分钟", config.monitor_interval_minutes)
 
+    # --- Pre-monitor: check and fill missing analysis reports ---
+    from src.storage import get_db
+    db = get_db()
+
+    missing_codes = _check_missing_analysis_reports(monitor_codes, db)
+    if missing_codes:
+        _run_pre_monitor_analysis(missing_codes, config)
+
+    logger.info("Pre-monitor check complete, starting monitor loop...")
+
+    # --- Monitor service construction ---
     from src.monitor.signal_extractor import SignalExtractor
     from src.monitor.signal_tracker import SignalTracker
     from src.monitor.monitor_service import MonitorService
-    from src.storage import get_db
     from data_provider import DataFetcherManager
     from src.notification import NotificationService
 
     extractor = SignalExtractor()
     tracker = SignalTracker(db_path="data/monitor_state.db")
-    db = get_db()
     fetcher = DataFetcherManager()
     notifier = NotificationService()
 
@@ -1014,9 +1174,8 @@ def main() -> int:
             )
             return 0
 
-        # 模式2.5: 盘中监测模式
-        monitor_enabled = getattr(args, 'monitor', False) or getattr(config, 'monitor_enabled', False)
-        if monitor_enabled:
+        # 模式2.5: 盘中监测模式（仅通过 --monitor CLI 参数激活）
+        if getattr(args, 'monitor', False):
             monitor_codes = getattr(config, 'monitor_stock_list', []) or stock_codes
             if not monitor_codes:
                 logger.error("盘中监测模式已启用但未配置监控列表 (MONITOR_STOCK_LIST)")

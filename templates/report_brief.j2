@@ -1,11 +1,17 @@
 # 🎯 {{ report_date }} {{ labels.brief_title }}
 
-> {{ results|length }} {{ labels.stock_unit_compact }} | 🟢{{ buy_count }} 🟡{{ hold_count }} 🔴{{ sell_count }}
+> {{ total_count }} {{ labels.stock_unit_compact }} | 🟢{{ buy_count }} 🟡{{ hold_count }} 🔴{{ sell_count }}{% if failed_items %} | ⚠️失败:{{ failed_items|length }}{% endif %}
+{% if failed_items %}
+{% for item in failed_items %}
+⚠️ **{{ item.name or item.code or '?' }}({{ item.code or '?' }})**: {{ item.error_message or '未知错误' }}
+{% endfor %}
+---
+{% endif %}
 
 {% for e in enriched %}
 {% set dash = e.result.dashboard or {} %}
 {% set core = (dash.get('core_conclusion') or {}) if dash else {} %}
-{% set one = (core.get('one_sentence') or e.result.analysis_summary or '')[:60] %}
+{% set one = smart_truncate(core.get('one_sentence') or e.result.analysis_summary or '', 120) %}
 **{{ e.stock_name }}({{ e.result.code }})** {{ e.signal_emoji }} {{ e.localized_operation_advice }} | {{ labels.score_label }} {{ e.result.sentiment_score }} | {{ one }}
 {% endfor %}
 

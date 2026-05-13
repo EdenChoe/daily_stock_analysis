@@ -40,6 +40,14 @@ MARKET_TIMEZONE = {
     "us": "America/New_York",
 }
 
+# Market -> daily trading sessions (open_h, open_m), (close_h, close_m)
+# Each market may have one or more sessions per day (e.g. lunch break)
+MARKET_SESSIONS: dict = {
+    "cn": [((9, 30), (11, 30)), ((13, 0), (15, 0))],
+    "hk": [((9, 30), (12, 0)), ((13, 0), (16, 0))],
+    "us": [((9, 30), (16, 0))],
+}
+
 
 def get_market_for_stock(code: str) -> Optional[str]:
     """
@@ -184,6 +192,66 @@ def get_open_markets_today() -> Set[str]:
             logger.warning("get_open_markets_today fail-open for %s: %s", mkt, e)
             result.add(mkt)
     return result
+
+
+def is_market_session_ended(market: str) -> bool:
+    """
+    Check if the given market's last trading session has ended for today.
+
+    Returns True if the current local time is past the latest session close;
+    this is independent of whether today is a trading day — a non-trading day
+    is always "ended" by this check.
+
+    Args:
+        market: 'cn' | 'hk' | 'us'
+
+    Returns:
+        True if the market's last session has closed, False otherwise
+    """
+    tz_name = MARKET_TIMEZONE.get(market)
+    sessions = MARKET_SESSIONS.get(market, [])
+    if not tz_name or not sessions:
+        return True
+
+    now_local = datetime.now(ZoneInfo(tz_name))
+    t = now_local.hour * 60 + now_local.minute
+
+    last_close = max(close_h * 60 + close_m for _, (close_h, close_m) in sessions)
+    return t > last_close
+
+
+def get_market_session_status(market: str) -> str:
+    """
+    Return the current session status for a market.
+
+    Returns:
+        'pre-open' — before first session today
+        'in-session' — currently within a trading session
+        'lunch-break' — between sessions (multi-session markets only)
+        'post-close' — after last session today
+    """
+    tz_name = MARKET_TIMEZONE.get(market)
+    sessions = MARKET_SESSIONS.get(market, [])
+    if not tz_name or not sessions:
+        return "in-session"  # unknown: assume open
+
+    now_local = datetime.now(ZoneInfo(tz_name))
+    t = now_local.hour * 60 + now_local.minute
+
+    first_open = min(open_h * 60 + open_m for (open_h, open_m), _ in sessions)
+    last_close = max(close_h * 60 + close_m for _, (close_h, close_m) in sessions)
+
+    if t < first_open:
+        return "pre-open"
+    if t > last_close:
+        return "post-close"
+
+    for (open_h, open_m), (close_h, close_m) in sessions:
+        open_t = open_h * 60 + open_m
+        close_t = close_h * 60 + close_m
+        if open_t <= t <= close_t:
+            return "in-session"
+    return "lunch-break"
 
 
 def compute_effective_region(

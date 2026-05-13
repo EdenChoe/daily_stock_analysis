@@ -47,7 +47,7 @@ from src.agent.protocols import (
 from src.agent.runner import parse_dashboard_json
 from src.agent.tools.registry import ToolRegistry
 from src.config import AGENT_MAX_STEPS_DEFAULT
-from src.report_language import normalize_report_language
+from src.report_language import normalize_report_language, smart_truncate
 
 if TYPE_CHECKING:
     from src.agent.executor import AgentResult
@@ -1112,7 +1112,7 @@ class AgentOrchestrator:
         )
         if not analysis_summary:
             analysis_summary = f"多 Agent 未生成完整仪表盘，当前按{_signal_to_operation(decision_type)}处理。"
-        analysis_summary = _truncate_text(analysis_summary, 400)
+        analysis_summary = smart_truncate(analysis_summary, 400)
 
         trend_prediction = _first_non_empty_text(
             payload.get("trend_prediction"),
@@ -1203,7 +1203,7 @@ class AgentOrchestrator:
             intelligence["latest_news"] = latest_news
 
         if not core.get("one_sentence"):
-            core["one_sentence"] = _truncate_text(analysis_summary, 120)
+            core["one_sentence"] = smart_truncate(analysis_summary, 120)
         if not core.get("time_sensitivity"):
             core["time_sensitivity"] = "本周内"
         if not core.get("signal_type"):
@@ -1243,7 +1243,7 @@ class AgentOrchestrator:
         key_points = payload.get("key_points")
         if not isinstance(key_points, list) or not key_points:
             key_points = [
-                _truncate_text(op.reasoning, 120)
+                smart_truncate(op.reasoning, 120)
                 for op in ctx.opinions
                 if isinstance(op.reasoning, str) and op.reasoning.strip()
             ][:5]

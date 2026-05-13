@@ -11,7 +11,10 @@
   3. `templates/` 中 Markdown 报告模板的估值表格格式
   4. `data_provider/` 中缓存调用接口
 - 改 `etf_valuation_cache.py` 的缓存键逻辑时，注意基本面缓存键包含 `budget_seconds` 的 100ms 分桶——不同预算的调用不会共享缓存
-- 改 `report_renderer.py` 的报告格式时，必须同步更新 API schema（`api/v1/schemas/`）和前端渲染逻辑
+- 改 `report_renderer.py` 或 Jinja2 模板中的报告格式时，必须同步检查 `notification.py` 中对应的 Python fallback 路径（两条渲染路径必须同时更新）
+- 改 `notification.py` 的 `generate_dashboard_report`/`generate_brief_report`/`generate_wechat_dashboard` 签名时，必须同步更新 `pipeline.py` 中 `_generate_aggregate_report` 的传参
+- 改 `one_sentence` 截断逻辑时，必须同步更新 5 个截断点：`decision_agent.py`（Agent 路径后处理）、`orchestrator.py`（fallback 生成）、`notification.py`（3 处格式渲染）；Jinja2 模板（`report_brief.j2`、`report_wechat.j2`）通过 `smart_truncate` 全局函数统一处理
+- 改失败标的在报告中的展示位置时，注意现在有两条路径：Jinja2 模板（`report_markdown.j2` 等）在统计行后直接渲染；Python fallback（`notification.py`）也在统计行后渲染。两者必须保持一致
 - 改 `image_stock_extractor.py` 的 `EXTRACT_PROMPT` 时，必须在 PR 描述中附完整最新 prompt（AGENTS.md 稳定性护栏要求）
 - 改 `portfolio_service.py` 或 `portfolio_import_service.py` 时，必须同步检查 `PortfolioRepository` 的 `_invalidate_account_cache_in_session` 缓存无效化范围
 - 改 `stock_service.py` 的股票代码格式处理时，必须确认 `normalize_stock_code()` 与 `data_provider/base.py` 的行为一致
@@ -29,6 +32,8 @@
 - 改 `SearchService.resolve_etf_index_name()` 时：优先级为 pipeline 传入（来自 Tushare `etf_valuation`）> `US_INDEX_MAPPING` > ETF 名称推导（去掉 ETF/基金公司/联接 + 加"指数"后缀）。**禁止**新增任何 ETF→指数名的静态映射字典——历史静态映射已被证实全部错误（159825→半导体指数、517770→黄金指数），唯一可靠来源是 Tushare API 运行时数据
 - 改 `src/agent/tools/search_tools.py` 的 `_handle_search_comprehensive_intel` 或 `_handle_search_stock_news` 时，必须在调用 `search_comprehensive_intel()` / `search_stock_news()` 时传入 `index_name` 参数（通过 `resolve_etf_index_name()` 获取）；否则 Agent 路径的 ETF 搜索会缺失指数名称
 - 改 ETF 搜索相关逻辑时，注意 Agent 路径和 pipeline 路径是两条独立的搜索调用链：pipeline 路径从 `fundamental_context['etf_valuation']` 提取 `index_name` 传入；Agent 路径通过 `search_tools.py` 调用，需要自行调用 `resolve_etf_index_name()` 获取。两条路径必须分别验证
+- 改 `score` 或评分逻辑时，必须考虑 `ENABLE_REALTIME_TECHNICAL_INDICATORS` 的影响——开启时同一天不同时间的 MA/MACD/RSI 会随盘中价格漂移，产生 5-8 分的技术指标差异，叠加 LLM 随机性和搜索差异可放大到 29 分
+- 改估值守卫阈值时，必须注意 `_compute_percentiles` 的守卫**只看 PE_TTM 5Y**，不检查 3Y（3Y 对所有 ETF 都 ≤4，天然稀疏）；守卫按 PE 单一指标连坐 PB/PS/ROE，降低阈值是缓解手段而非根治
 
 ## 踩坑记录
 
@@ -42,3 +47,8 @@
 - **2026-05-11** — 估值守卫阈值 n<10 过严导致 11/24 ETF 估值全空：PE 需季度利润表做 TTM 反推，大部分成分股仅年报有数据，5Y 内 PE 点 <10 触发守卫清空 PB/PS/ROE → 根因：守卫阈值过高且按 PE 单一指标连坐所有指标 → 正确做法：阈值从 10 降为 5，后续考虑按指标独立守卫 + 保留 current 值仅隐藏分位点
 - **2026-05-11** — LLM 最终决策评分高度稳定（无搜索 + 休市时）：3 只 ETF 各跑 2 次，平均差异 1.7 分（159891: 76→75, 159883: 75→72, 515950: 71→72） → 确认此前观测到的 29 分波动主要来自实时盘中数据注入（`ENABLE_REALTIME_TECHNICAL_INDICATORS`）+ 新闻搜索结果差异 → `ENABLE_REALTIME_TECHNICAL_INDICATORS=false` 可消除技术指标漂移
 - **2026-05-11** — `parse_env_bool` 假值集合不含 `flase`：`.env` 中 `SEARCH_ENABLED=flase`（拼写错误）被当作 truthy 处理，因为 `"flase" not in {"0","false","no","off"}` → 根因：`parse_env_bool` 采用 falsy 白名单而非 truthy 黑名单 → 潜在改进：对不在白名单的值打印 warning
+- **2026-05-11** — 估值 3Y 窗口天然稀疏：TTM PE 依赖季度利润表去累计，大部分成分股仅有年报节点（1231）的数据，3 年内仅 ~4 个有效 PE 点，因此**所有 ETF 的 3Y n≤4 是正常现象**，守卫绝不应基于 3Y。3Y 分位在报告中显示为 `--` 是正确行为。
+- **2026-05-11** — 搜索对 LLM 评分的影响验证方法：同只 ETF 连续跑两次对比（搜索已关闭 + 休市 → 仅测 LLM 随机性；搜索开启 + 休市 → 隔离搜索差异）。结论：无搜索 diff=1~3 分，有搜索 diff=6 分 → 搜索是评分波动主因。
+- **2026-05-11** — 本地多轮测试时 API server 残留：`main.py` 完成后自动启动 API server 占用端口，阻塞后续运行。每次测试前需 `Stop-Process -Name python`。
+- **2026-05-12** — `one_sentence` 截断导致语义不完整：LLM 生成的 `one_sentence` 常达 80-100 字，多处硬性 `[:97]+"..."` 截断会导致如"叠加20…"的半句话 → 根因：5 个截断点（`decision_agent.py`、`orchestrator.py`、`notification.py`×2、Jinja2 模板×2）使用字符级截断，不考虑标点边界 → 正确做法：新增 `smart_truncate()` 函数在标点边界截断，限制从 100 提升到 120；Prompt 中 `one_sentence` 字数限制从 30→50 字（Agent 路径从 50→80 字）
+- **2026-05-12** — 失败标的隐藏在报告末尾：用户反馈分析失败的 ETF 不易发现，需翻到末尾才看到 → 正确做法：`failed_items` 从统计行末尾移到开头，统计行增加 `⚠️失败:N`；`_generate_failure_section` 的尾部追加逻辑改为在 `generate_dashboard_report`/`generate_brief_report` 内直接渲染

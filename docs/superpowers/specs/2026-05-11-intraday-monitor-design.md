@@ -202,3 +202,11 @@ New `.env` fields:
 - **DB migration is additive**: new table, no existing schema modified
 - **Notification channels unchanged**: monitor uses same `NotificationService` (read-only consumer)
 - **Feature-gated**: `MONITOR_ENABLED=false` means zero code paths execute
+- **Post-close detection** (2026-05-12 fix): `run_loop()` is a **persistent daemon** — when all sessions have ended it sleeps and retries instead of exiting, automatically resuming when markets reopen. `run_once()` skips computation when no market is in session, preventing off-hours pushes.
+- **Activation gate** (2026-05-12 fix): `--monitor` is only activated via CLI flag. `MONITOR_ENABLED` / `MONITOR_STOCK_LIST` no longer auto-activate monitor mode, preventing `python main.py` from skipping normal analysis.
+
+---
+
+## Changelog
+
+- 2026-05-12 — `run_loop()` 改为常驻守护循环 + `run_once()` 新增 `get_market_session_status()` 非交易时段跳过推送；`--monitor` 仅 CLI 激活，去掉自动启用

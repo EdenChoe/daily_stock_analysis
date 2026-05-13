@@ -118,6 +118,14 @@ def normalize_stock_code(stock_code: str) -> str:
 
 ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
 
+# Index proxy mapping: when an underlying index has no available data source,
+# use a closely-related proxy index instead. This is separate from the
+# per-source fallback maps (_HK_INDEX_SYMBOL_MAP, _GLOBAL_INDEX_YF_MAP) —
+# those try the SAME index from DIFFERENT sources; this tries a DIFFERENT index.
+INDEX_PROXY_MAP: dict = {
+    "HSSCITI.HI": ("HSTECH.HI", "恒生科技(代理恒生港股通科技主题)"),
+}
+
 
 def _is_us_market(code: str) -> bool:
     """判断是否为美股/美股指数代码（不含中文前后缀）。"""
@@ -1124,9 +1132,23 @@ class DataFetcherManager:
                 )
 
             if index_df is None or index_df.empty:
+                # --- Index proxy: isolated step, only for indices in INDEX_PROXY_MAP ---
+                proxy_result = self._try_index_proxy(
+                    index_code, start_date, end_date, stock_name, code,
+                )
+                if proxy_result is not None:
+                    proxy_df, proxy_name = proxy_result
+                    df = df.copy()
+                    df.attrs['volume_proxy'] = True
+                    df.attrs['volume_proxy_source'] = proxy_name
+                    df.attrs['volume_proxy_original_index'] = index_code
+                    return self._apply_index_volume(
+                        df, proxy_df, code, stock_name, proxy_name,
+                    )
+
                 logger.warning(
                     "[ETF成交量] %s(%s) Tushare + AkShare + YFinance 均无法获取标的指数 %s 的成交量，"
-                    "ETF 自身成交量不可靠，将标记为 volume_unreliable",
+                    "且无可用代理指数，ETF 自身成交量不可靠，将标记为 volume_unreliable",
                     stock_name, code, index_code,
                 )
                 df = df.copy()
@@ -1219,6 +1241,87 @@ class DataFetcherManager:
         df.attrs['volume_unreliable'] = True
         df.attrs['volume_unreliable_reason'] = "Tushare 不可用，无法解析 ETF→指数映射"
         return df
+
+    def _try_index_proxy(
+        self,
+        index_code: str,
+        start_date: str,
+        end_date: str,
+        stock_name: str,
+        code: str,
+    ) -> Optional[Tuple[pd.DataFrame, str]]:
+        """
+        Try a proxy index when the real underlying index has no data source.
+
+        This is an isolated mechanism, separate from the three-level fallback
+        chain. It activates ONLY when:
+        1. All three fallback levels (Tushare → AkShare → YFinance) failed
+           for the original index_code
+        2. The original index_code has a mapping in INDEX_PROXY_MAP
+
+        The proxy index is tried through the same three-level fallback chain.
+        If successful, returns (proxy_df, proxy_index_name); if not, returns None.
+
+        Args:
+            index_code: Original index code that failed all fallbacks (e.g. 'HSSCITI.HI')
+            start_date: Start date YYYY-MM-DD
+            end_date: End date YYYY-MM-DD
+            stock_name: ETF name for logging
+            code: ETF code for logging
+
+        Returns:
+            (DataFrame, proxy_index_name) or None
+        """
+        proxy_entry = INDEX_PROXY_MAP.get(index_code)
+        if proxy_entry is None:
+            return None
+
+        proxy_code, proxy_name = proxy_entry
+        logger.info(
+            "[ETF成交量-proxy] %s(%s) 原标的指数 %s 无数据源，"
+            "尝试代理指数 %s (%s)",
+            stock_name, code, index_code, proxy_code, proxy_name,
+        )
+
+        # Step 1: Tushare (find TushareFetcher and call get_index_daily_data)
+        proxy_df = None
+        tushare_fetcher = None
+        for fetcher in self._fetchers:
+            if hasattr(fetcher, 'get_index_daily_data') and hasattr(fetcher, 'resolve_etf_index') and fetcher.is_available():
+                tushare_fetcher = fetcher
+                break
+        if tushare_fetcher:
+            proxy_df = tushare_fetcher.get_index_daily_data(
+                index_code=proxy_code,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        # Step 2: AkShare
+        if proxy_df is None or proxy_df.empty:
+            proxy_df = self._enrich_etf_volume_get_akshare(
+                proxy_code, start_date, end_date, stock_name, code,
+            )
+
+        # Step 3: YFinance
+        if proxy_df is None or proxy_df.empty:
+            proxy_df = self._enrich_etf_volume_get_yfinance(
+                proxy_code, start_date, end_date, stock_name, code,
+            )
+
+        if proxy_df is None or proxy_df.empty:
+            logger.warning(
+                "[ETF成交量-proxy] %s(%s) 代理指数 %s 也无数据，"
+                "仍将标记为 volume_unreliable",
+                stock_name, code, proxy_code,
+            )
+            return None
+
+        logger.info(
+            "[ETF成交量-proxy] %s(%s) 代理指数 %s 成交量获取成功, rows=%d",
+            stock_name, code, proxy_code, len(proxy_df),
+        )
+        return proxy_df, proxy_name
 
     def _apply_index_volume(
         self, df: pd.DataFrame, index_df: pd.DataFrame,

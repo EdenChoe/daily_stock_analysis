@@ -1,6 +1,15 @@
 ## 🎯 {{ report_date }} {{ labels.dashboard_title }}
 
-> {{ results|length }} {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}
+> {{ total_count }} {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}{% if failed_items %} | ⚠️失败:{{ failed_items|length }}{% endif %}
+
+{% if failed_items %}
+⚠️ **{{ labels.analyzed_prefix }}{{ failed_items|length }}{{ labels.stock_unit }}失败**：
+{% for item in failed_items %}
+- **{{ item.name or item.code or '?' }}({{ item.code or '?' }})**: {{ item.error_message or '未知错误' }}
+{% endfor %}
+
+---
+{% endif %}
 
 {% if summary_only %}
 **📊 {{ labels.summary_heading }}**
@@ -19,7 +28,7 @@
 
 {% set one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary %}
 {% if one_sentence %}
-📌 **{{ one_sentence if one_sentence|length <= 100 else one_sentence[:97] + '...' }}**
+📌 **{{ smart_truncate(one_sentence, 120) }}**
 {% endif %}
 
 {% if intel.get('earnings_outlook') %}

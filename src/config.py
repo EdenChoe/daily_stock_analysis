@@ -587,7 +587,6 @@ class Config:
 
     # === 盘中监控配置 ===
     monitor_stock_list: List[str] = field(default_factory=list)
-    monitor_enabled: bool = False
     monitor_interval_minutes: int = 30
 
     # === 飞书云文档配置 ===
@@ -1088,10 +1087,6 @@ class Config:
             for c in monitor_list_str.split(',')
             if (c or "").strip()
         ]
-        monitor_enabled = parse_env_bool(os.getenv('MONITOR_ENABLED'), default=False)
-        # If MONITOR_STOCK_LIST is set, auto-enable monitor
-        if monitor_stock_list and not monitor_enabled:
-            monitor_enabled = True
         monitor_interval = int(os.getenv('MONITOR_INTERVAL_MINUTES', '30').strip())
 
         # === LiteLLM multi-key parsing ===
@@ -1327,7 +1322,6 @@ class Config:
         return cls(
             stock_list=stock_list,
             monitor_stock_list=monitor_stock_list,
-            monitor_enabled=monitor_enabled,
             monitor_interval_minutes=monitor_interval,
             feishu_app_id=os.getenv('FEISHU_APP_ID'),
             feishu_app_secret=os.getenv('FEISHU_APP_SECRET'),

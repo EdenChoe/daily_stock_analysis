@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Intraday buy/sell signal monitoring service.
+"""Intraday buy/sell signal monitoring service (persistent daemon).
 
-Runs during market hours, comparing real-time data against the latest
-post-close analysis report to detect signal changes.
+Continuously detects signal changes relative to the latest post-close
+analysis report; computes/pushes only during market sessions, sleeps
+otherwise — never exits automatically.
 """
 
 import json
@@ -11,7 +12,12 @@ import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
-from src.core.trading_calendar import get_open_markets_today, get_market_for_stock
+from src.core.trading_calendar import (
+    get_open_markets_today,
+    get_market_for_stock,
+    is_market_session_ended,
+    get_market_session_status,
+)
 from src.monitor.signal_extractor import MonitorSignal, SignalExtractor
 from src.monitor.signal_tracker import SignalChange, SignalTracker
 from src.analyzer import AnalysisResult
@@ -54,6 +60,10 @@ class MonitorService:
     def run_once(self) -> Tuple[List[SignalChange], bool]:
         """Execute one monitoring cycle.
 
+        Skips computation and returns empty when no monitored market is
+        currently in an active trading session (pre-open, lunch-break,
+        post-close, or non-trading day).
+
         Returns:
             (changes, is_full_push)
             - changes: list of signal diffs (empty if nothing changed)
@@ -62,6 +72,14 @@ class MonitorService:
         open_markets = get_open_markets_today()
         if not open_markets:
             logger.info("Monitor: all markets closed, skipping cycle")
+            return [], False
+
+        any_in_session = any(
+            get_market_session_status(get_market_for_stock(code) or "cn") == "in-session"
+            for code in self.stock_codes
+        )
+        if not any_in_session:
+            logger.debug("Monitor: no monitored market currently in session, skipping cycle")
             return [], False
 
         # Determine if this is the first push of the session
@@ -430,45 +448,98 @@ class MonitorService:
     # Main loop
     # ------------------------------------------------------------------
 
-    def run_loop(self, interval_minutes: int = 30):
-        """Run monitoring loop during market hours.
+    # A-share market hours (CN timezone)
+    _CN_MORNING_OPEN = (9, 30)   # 9:30
+    _CN_MORNING_CLOSE = (11, 30) # 11:30
+    _CN_AFTERNOON_OPEN = (13, 0) # 13:00
+    _CN_AFTERNOON_CLOSE = (15, 0) # 15:00
+    _PRE_OPEN_MINUTES = 30       # start monitoring this many minutes before open
+    _PRE_CLOSE_MINUTES = 30      # switch to fast interval this many minutes before close
 
-        Sleeps until the next :00 or :30 mark between cycles. Exits when
-        all monitored markets have closed for the day.
+    def _current_interval(self) -> int:
+        """Determine the monitoring interval (minutes) based on current time.
+
+        Returns 10 minutes during pre-open and pre-close windows,
+        otherwise returns the default 30 minutes.
+        """
+        now = datetime.now()
+        h, m = now.hour, now.minute
+        t = h * 60 + m  # minutes since midnight
+
+        morning_open = self._CN_MORNING_OPEN[0] * 60 + self._CN_MORNING_OPEN[1]
+        morning_close = self._CN_MORNING_CLOSE[0] * 60 + self._CN_MORNING_CLOSE[1]
+        afternoon_open = self._CN_AFTERNOON_OPEN[0] * 60 + self._CN_AFTERNOON_OPEN[1]
+        afternoon_close = self._CN_AFTERNOON_CLOSE[0] * 60 + self._CN_AFTERNOON_CLOSE[1]
+
+        # Pre-open: 30 min before morning session
+        pre_open_start = morning_open - self._PRE_OPEN_MINUTES
+        if pre_open_start <= t < morning_open:
+            return 10
+
+        # Pre-close: 30 min before afternoon close
+        pre_close_start = afternoon_close - self._PRE_CLOSE_MINUTES
+        if pre_close_start <= t < afternoon_close:
+            return 10
+
+        return 30
+
+    def run_loop(self, interval_minutes: int = 30):
+        """Run daemon monitoring loop — runs forever, only computes in session.
+
+        Automatically switches to 10-minute intervals during:
+        - Pre-open window (30 min before 9:30)
+        - Pre-close window (last 30 min before 15:00)
+        Otherwise uses the configured interval (default 30 min).
+
+        When all monitored markets are closed (non-trading day, or all
+        sessions ended for the day), the loop sleeps (30 min) and retries
+        without computing — it never exits automatically.
         """
         logger.info(
-            "Monitor: starting loop — %d codes, interval=%d min",
+            "Monitor: starting daemon loop — %d codes, interval=%d min",
             len(self.stock_codes), interval_minutes,
         )
 
         while True:
             open_markets = get_open_markets_today()
             if not open_markets:
-                logger.info("Monitor: all markets closed, exiting loop")
-                break
+                logger.debug("Monitor: no markets open today, sleeping %d min", interval_minutes)
+                self._sleep_to_next_check(max(interval_minutes, 30))
+                continue
+
+            all_ended = all(
+                is_market_session_ended(get_market_for_stock(code) or "cn")
+                for code in self.stock_codes
+            )
+            if all_ended:
+                logger.debug(
+                    "Monitor: all monitored markets closed for today, "
+                    "sleeping %d min",
+                    interval_minutes,
+                )
+                self._sleep_to_next_check(max(interval_minutes, 30))
+                continue
 
             changes, is_full = self.run_once()
 
             if is_full or changes:
                 self._push_signals(changes, is_full)
 
-            # Sleep until next check point
-            self._sleep_to_next_check(interval_minutes)
+            # Dynamic interval: fast (10min) near open/close, normal otherwise
+            effective_interval = self._current_interval()
+            self._sleep_to_next_check(effective_interval)
 
     def _sleep_to_next_check(self, interval_minutes: int):
-        """Sleep until the next :00 or :30 minute mark."""
+        """Sleep until the next interval boundary minute mark."""
         now = datetime.now()
         current_minute = now.minute
-        # Find the next interval boundary
         remainder = current_minute % interval_minutes
         if remainder == 0:
-            # Right on the boundary — wait full interval
             wait = interval_minutes * 60
         else:
             wait = (interval_minutes - remainder) * 60
-        # Subtract seconds to land just before the boundary
         wait -= now.second
         if wait < 0:
-            wait = 60  # safety floor
-        logger.debug("Monitor: sleeping %d seconds until next check", wait)
+            wait = 60
+        logger.debug("Monitor: sleeping %d seconds until next check (interval=%d min)", wait, interval_minutes)
         time.sleep(wait)

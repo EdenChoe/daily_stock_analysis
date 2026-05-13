@@ -1822,8 +1822,7 @@ class StockAnalysisPipeline:
     ) -> None:
         """保存分析报告到本地文件（与通知推送解耦）"""
         try:
-            report = self._generate_aggregate_report(results, report_type)
-            report = self._maybe_append_failure_section(report, failed_items)
+            report = self._generate_aggregate_report(results, report_type, failed_items=failed_items)
             filepath = self.notifier.save_report_to_file(report)
             logger.info(f"决策仪表盘日报已保存: {filepath}")
         except Exception as e:
@@ -1877,12 +1876,11 @@ class StockAnalysisPipeline:
         Args:
             results: 分析结果列表
             skip_push: 是否跳过推送（仅保存到本地，用于单股推送模式）
-            failed_items: 分析失败的标的列表，追加在报告末尾
+            failed_items: 分析失败的标的列表，置于报告开头
         """
         try:
             logger.info("生成决策仪表盘日报...")
-            report = self._generate_aggregate_report(results, report_type)
-            report = self._maybe_append_failure_section(report, failed_items)
+            report = self._generate_aggregate_report(results, report_type, failed_items=failed_items)
 
             # 跳过推送（单股推送模式 / 合并模式：报告已由 _save_local_report 保存）
             if skip_push:
@@ -2072,11 +2070,12 @@ class StockAnalysisPipeline:
         self,
         results: List[AnalysisResult],
         report_type: ReportType,
+        failed_items: Optional[List[AnalysisResult]] = None,
     ) -> str:
         """Generate aggregate report with backward-compatible notifier fallback."""
         generator = getattr(self.notifier, "generate_aggregate_report", None)
         if callable(generator):
-            return generator(results, report_type)
+            return generator(results, report_type, failed_items=failed_items)
         if report_type == ReportType.BRIEF and hasattr(self.notifier, "generate_brief_report"):
-            return self.notifier.generate_brief_report(results)
-        return self.notifier.generate_dashboard_report(results)
+            return self.notifier.generate_brief_report(results, failed_items=failed_items)
+        return self.notifier.generate_dashboard_report(results, failed_items=failed_items)
