@@ -6,13 +6,15 @@ A股自选股智能分析系统 - 搜索服务模块
 
 职责：
 1. 提供统一的新闻搜索接口
-2. 支持 Bocha、Tavily、Brave、SerpAPI、SearXNG、QwenSearch 多种搜索引擎
-3. 多 Key 负载均衡和故障转移
-4. 搜索结果缓存和格式化
+2. 支持 Anspire、Tavily、Brave、SerpAPI、SearXNG、QwenSearch 等多种搜索引擎
+3. AkShare stock_news_em 作为免费新闻回退（无需 API Key）
+4. 多 Key 负载均衡和故障转移
+5. 搜索结果缓存和格式化
 """
 
 import logging
 import re
+import random
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -37,6 +39,7 @@ from src.config import (
     NEWS_STRATEGY_WINDOWS,
     normalize_news_strategy_profile,
     resolve_news_window_days,
+    get_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -2670,10 +2673,18 @@ class SearchService:
 
     @property
     def is_available(self) -> bool:
-        """检查是否有可用的搜索引擎"""
+        """检查是否有可用的搜索引擎或 AkShare 新闻回退"""
         if not self._search_enabled:
             return False
-        return any(p.is_available for p in self._providers)
+        # AkShare is free (no API key needed), so it's always available
+        # if the library is installed — check once
+        if any(p.is_available for p in self._providers):
+            return True
+        try:
+            import akshare  # noqa: F401
+            return True
+        except ImportError:
+            return False
 
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
         """Build a cache key from query parameters."""
@@ -2747,6 +2758,104 @@ class SearchService:
             news_max_age_days=self.news_max_age_days,
             news_strategy_profile=self.news_strategy_profile,
         )
+
+    def _fetch_akshare_news(
+        self,
+        stock_code: str,
+        stock_name: str,
+        max_results: int = 5,
+        search_days: int = 3,
+    ) -> Optional[SearchResponse]:
+        """
+        Fetch stock news from AkShare as a fallback source.
+
+        AkShare stock_news_em() provides structured financial news for a
+        specific stock code — up to 10 items from 东方财富. No API key required.
+
+        This is NOT a BaseSearchProvider because it operates on stock codes
+        (not query strings) and needs no API key.
+
+        Returns None when AkShare is unavailable, call fails, or all results
+        are filtered out. None means "no AkShare data; proceed with whatever
+        we have from web search."
+        """
+        try:
+            import akshare as ak
+        except ImportError:
+            logger.warning("akshare 未安装，跳过 AkShare 新闻回退")
+            return None
+
+        cfg = get_config()
+        sleep_time = random.uniform(cfg.akshare_sleep_min, cfg.akshare_sleep_max)
+        logger.debug("AkShare 新闻回退: 速率限制休眠 %.2f 秒", sleep_time)
+        time.sleep(sleep_time)
+
+        try:
+            df = ak.stock_news_em(symbol=stock_code)
+        except Exception as e:
+            logger.warning("AkShare stock_news_em(%s) 调用失败: %s", stock_code, e)
+            return None
+
+        if df is None or df.empty:
+            logger.info("AkShare stock_news_em(%s) 返回空数据", stock_code)
+            return None
+
+        # Convert DataFrame rows to SearchResult objects
+        results: List[SearchResult] = []
+        for _, row in df.iterrows():
+            title = str(row.get("新闻标题", "")).strip()
+            snippet = str(row.get("新闻内容", "")).strip()
+            url = str(row.get("新闻链接", "")).strip()
+            source = str(row.get("文章来源", "")).strip()
+            published_date_raw = row.get("发布时间")
+
+            if not title or not url:
+                continue
+
+            # Normalize published_date
+            published_date: Optional[str] = None
+            if published_date_raw is not None:
+                if isinstance(published_date_raw, datetime):
+                    published_date = published_date_raw.isoformat()
+                else:
+                    normalized = self._normalize_news_publish_date(published_date_raw)
+                    if normalized:
+                        published_date = normalized.isoformat()
+                    else:
+                        published_date = str(published_date_raw).strip()
+
+            results.append(SearchResult(
+                title=title,
+                snippet=snippet[:500] if snippet else "",
+                url=url,
+                source=source or "东方财富",
+                published_date=published_date,
+            ))
+
+        if not results:
+            logger.info("AkShare %s 新闻转换后无有效结果", stock_code)
+            return None
+
+        # Apply the same freshness filtering as web search results
+        raw_response = SearchResponse(
+            query=f"{stock_name}({stock_code}) AkShare新闻",
+            results=results,
+            provider="AkShare",
+            success=True,
+        )
+        filtered_response = self._filter_news_response(
+            raw_response,
+            search_days=search_days,
+            max_results=max_results,
+            log_scope=f"{stock_code}:AkShare:stock_news_fallback",
+        )
+
+        if not filtered_response.success or not filtered_response.results:
+            logger.info("AkShare %s 新闻过滤后无有效结果", stock_code)
+            return None
+
+        logger.info("AkShare 回退: %s(%s) 返回 %d 条新闻", stock_name, stock_code, len(filtered_response.results))
+        return filtered_response
 
     @classmethod
     def _provider_request_size(cls, max_results: int) -> int:
@@ -3194,11 +3303,50 @@ class SearchService:
 
             if prefer_chinese:
                 best_to_return = best_preferred_response or fallback_response
+                # If web search returned fewer results than desired, try AkShare supplement
                 if best_to_return is not None:
+                    current_count = len(best_to_return.results)
+                    if current_count < max_results:
+                        akshare_response = self._fetch_akshare_news(
+                            stock_code, stock_name,
+                            max_results=max_results,
+                            search_days=search_days,
+                        )
+                        if akshare_response is not None and akshare_response.results:
+                            # Merge: web results first, AkShare appended, URL dedup
+                            merged_results = list(best_to_return.results)
+                            existing_urls = {r.url for r in merged_results}
+                            for ak_item in akshare_response.results:
+                                if ak_item.url not in existing_urls:
+                                    merged_results.append(ak_item)
+                                    existing_urls.add(ak_item.url)
+                            merged_response = SearchResponse(
+                                query=best_to_return.query,
+                                results=merged_results[:max_results],
+                                provider=f"{best_to_return.provider}+AkShare",
+                                success=True,
+                                search_time=best_to_return.search_time,
+                            )
+                            logger.info(
+                                "Web搜索仅有 %s 条结果，AkShare 补充后共 %s 条",
+                                current_count,
+                                len(merged_response.results),
+                            )
+                            best_to_return = merged_response
                     self._put_cache(cache_key, best_to_return)
                     return best_to_return
 
             if had_provider_success:
+                # All providers succeeded but results were all filtered out — try AkShare
+                akshare_response = self._fetch_akshare_news(
+                    stock_code, stock_name,
+                    max_results=max_results,
+                    search_days=search_days,
+                )
+                if akshare_response is not None and akshare_response.results:
+                    logger.info("所有搜索结果被过滤，AkShare 回退提供 %s 条新闻", len(akshare_response.results))
+                    self._put_cache(cache_key, akshare_response)
+                    return akshare_response
                 return SearchResponse(
                     query=query,
                     results=[],
@@ -3207,7 +3355,21 @@ class SearchService:
                     error_message=None,
                 )
             
-            # 所有引擎都失败
+            # 所有引擎都失败，尝试 AkShare 新闻回退
+            akshare_response = self._fetch_akshare_news(
+                stock_code, stock_name,
+                max_results=max_results,
+                search_days=search_days,
+            )
+            if akshare_response is not None and akshare_response.results:
+                logger.info(
+                    "所有搜索引擎失败，AkShare 回退成功: %s 条新闻",
+                    len(akshare_response.results),
+                )
+                self._put_cache(cache_key, akshare_response)
+                return akshare_response
+
+            # AkShare 也无数据，返回最终失败
             return SearchResponse(
                 query=query,
                 results=[],

@@ -11,15 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [修复] 盘中监控休市后行为修正：`run_loop()` 改为常驻守护循环，休市/非交易日时只休眠不退出，下一交易时段自动恢复；`run_once()` 新增 `get_market_session_status()` 检查，交易时段外跳过计算和推送；`--monitor` 仅通过 CLI 参数激活，移除 `MONITOR_ENABLED` 配置项和自动启用逻辑
+- [修复] 一句话决策截断修复：`smart_truncate()` 函数替代字符级硬截断，在标点边界截断避免语义不完整（如"叠加20…"）；LLM prompt 字数限制从 30→50 字（Pipeline）/ 50→80 字（Agent）；后处理截断上限从 100→120 字；5 处截断点（`decision_agent.py`、`orchestrator.py`、`notification.py`×2、Jinja2 模板×2）全部统一使用 `smart_truncate`
+- [改进] 失败标的统计前置：分析失败的标的从报告末尾移至统计行之后首屏展示，统计行增加 `⚠️失败:N` 标记和总数修正；`generate_dashboard_report`/`generate_brief_report`/`generate_wechat_dashboard` 和 Jinja2 模板均支持 `failed_items` 参数
 - [改进] 盘中信号命名区分：盘中信号使用 `可买/等待/止盈/止损`，与分析报告的 `买入/持有/卖出` 明确区分；SELL 根据原因（止盈/止损）自动选择展示标签；表头改为"盘中空仓/盘中持仓"
 - [新功能] 盘中实时信号计算：监控不再照搬报告 BUY/HOLD/SELL，而是用实时价格对比报告结构化价位（入场/止损/目标）重新判断盘中信号——空仓（止损<价≤入场→BUY，入场<价≤目标→HOLD，价>目标→SELL）、持仓（价≤止损→SELL，止损<价≤目标→HOLD，价>目标→SELL）；信号变化检测也基于盘中信号
 - [新功能] 盘中买卖信号监测结构化买卖点：读取 `AnalysisHistory` 已有的 `ideal_buy`/`stop_loss`/`take_profit` Float 列，通知中展示 `入场: 1.05 | 止损: 1.04 | 目标: 1.14` 替代冗长原文；缺失时自动回退 `position_advice` 原文
 - [改进] 监测服务日期缓存：新增 `monitor_daily_state` 表按日追踪全量推送状态，确保进程重启后当日首轮仍为全量推送（之前仅依赖 tracker 行存在性判断，重启后错误地跳为增量模式）
 - [新功能] 盘中买卖信号监测：新增 `src/monitor/` 模块（SignalExtractor + SignalTracker + MonitorService），开盘时段每 N 分钟拉实时行情与上一交易日报告比对，仅在信号方向变化时推送通知；支持全量推送（开盘）和增量推送（盘中间隔），邮件/企微/飞书等全渠道覆盖
-- [新功能] 监测配置项：`MONITOR_STOCK_LIST`（独立监控列表）、`MONITOR_ENABLED`、`MONITOR_INTERVAL_MINUTES`；CLI 入口 `--monitor`
+- [新功能] 监测配置项：`MONITOR_STOCK_LIST`（独立监控列表）、`MONITOR_INTERVAL_MINUTES`；CLI 入口 `--monitor`（`MONITOR_ENABLED` 已移除，不再自动激活监控模式）
 - [改进] 分析失败标的上报：成交量不可靠时 pipeline 返回 `AnalysisResult(success=False)` 携带失败原因（替代此前静默 `return None`），`run()` 收集失败项并写入通知报告末尾「⚠️ 分析失败标的」表格；覆盖所有通知渠道（邮件/飞书/企微/钉钉/Telegram）及本地报告保存和飞书云文档
 - [改进] ETF 成交量增强 fallback 链扩展为三级：Tushare → AkShare → YFinance（全球指数 NDX/SPX/N225），三级均失败才标记 volume_unreliable
 - [改进] YfinanceFetcher 新增 get_index_daily_data() 方法，支持获取全球指数（纳斯达克100、标普500、日经225）日线数据用于 ETF 成交量增强
+- [新功能] AkShare 新闻搜索回退：当所有 Web 搜索引擎（Anspire/Tavily 等）失败或返回不足时，自动调用 AkShare `stock_news_em()` 获取个股新闻作为兜底；无需 API Key，100%免费；三种触发场景：Outcome C（所有引擎失败→AkShare 独立回退）、Outcome A（中文结果不足→AkShare 补充合并）、Outcome B（全部被时效过滤→AkShare 兜底）；修改 `SearchService.is_available` 使其在仅有 AkShare 可用时仍返回 True
 - [改进] us_index_mapping.py 新增 N225（日经225指数）映射
 - [修复] HSSCITI.HI（恒生港股通科技指数）确认无免费数据源，已记录为已知限制
 - [新功能] QwenSearchProvider：接入 Qwen3.6-plus Responses API（web_search + web_extractor），作为搜索服务 Provider 链中 Anspire 之后的优先级位置；独立配置 `QWEN_SEARCH_API_KEY` / `QWEN_SEARCH_BASE_URL` / `QWEN_SEARCH_MODEL`，未配置时默认关闭；解析 Qwen 响应中 web_search_call URLs 和 message 富文本，提取结构化标题/摘要/链接/发布日期

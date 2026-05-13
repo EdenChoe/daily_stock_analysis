@@ -59,6 +59,8 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             or _response([_result("default", datetime.now().date().isoformat())])
         )
         service._providers[0].search = mock_search
+        # Prevent AkShare fallback from interfering with existing unit tests
+        service._fetch_akshare_news = MagicMock(return_value=None)
         return service, mock_search
 
     def test_effective_window_uses_profile_and_news_max_age(self) -> None:
@@ -146,6 +148,7 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             search=MagicMock(return_value=_response([_result("fresh", fresh)])),
         )
         service._providers = [p1, p2]
+        service._fetch_akshare_news = MagicMock(return_value=None)
 
         resp = service.search_stock_news("600519", "贵州茅台", max_results=3)
         self.assertEqual([r.title for r in resp.results], ["fresh"])
@@ -180,6 +183,7 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             search=MagicMock(return_value=_response([_result("中文资讯", fresh)])),
         )
         service._providers = [p1, p2]
+        service._fetch_akshare_news = MagicMock(return_value=None)
 
         resp = service.search_stock_news("600519", "贵州茅台", max_results=3)
         self.assertEqual([r.title for r in resp.results], ["中文资讯"])
