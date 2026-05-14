@@ -69,6 +69,7 @@ class BacktestRepository:
         with self.db.get_session() as session:
             try:
                 if replace_existing:
+                    # --- LLM-advice backtest path (analysis_history_id is not None) ---
                     analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
                     key_pairs = sorted({(r.eval_window_days, r.engine_version, r.strategy_id) for r in results})
 
@@ -84,6 +85,25 @@ class BacktestRepository:
                             else:
                                 conds.append(BacktestResult.strategy_id.is_(None))
                             session.execute(delete(BacktestResult).where(and_(*conds)))
+
+                    # --- Strategy backtest path (analysis_history_id IS NULL) ---
+                    strategy_keys = sorted({
+                        (r.code, r.eval_window_days, r.engine_version, r.strategy_id)
+                        for r in results
+                        if r.analysis_history_id is None and r.strategy_id is not None
+                    })
+                    for code, window_days, engine_version, strat_id in strategy_keys:
+                        session.execute(
+                            delete(BacktestResult).where(
+                                and_(
+                                    BacktestResult.analysis_history_id.is_(None),
+                                    BacktestResult.code == code,
+                                    BacktestResult.eval_window_days == window_days,
+                                    BacktestResult.engine_version == engine_version,
+                                    BacktestResult.strategy_id == strat_id,
+                                )
+                            )
+                        )
 
                 session.add_all(results)
                 session.commit()

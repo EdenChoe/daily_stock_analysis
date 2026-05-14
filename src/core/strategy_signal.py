@@ -143,14 +143,19 @@ class BullTrendExtractor(BaseSignalExtractor):
                         confidence=0.75 if bias_ma5 <= 0.01 else 0.6,
                         metadata={"ma_alignment": "bull", "bias_ma5": round(bias_ma5 * 100, 2)},
                     ))
-                elif ma5 < ma20:
+            else:
+                # Trend break: MA5 crosses below MA20 (death cross)
+                # indicates the bullish trend has broken down
+                ma5_prev = df["MA5"].iloc[i - 1]
+                ma20_prev_bar = df["MA20"].iloc[i - 1]
+                if ma5_prev >= ma20_prev_bar and ma5 < ma20:
                     signals.append(SignalResult(
                         strategy_id="bull_trend",
                         signal_date=df["date"].iloc[i],
                         signal_type="sell",
                         entry_price=close,
                         confidence=0.7,
-                        metadata={"reason": "trend_broken"},
+                        metadata={"reason": "trend_broken", "ma5": round(ma5, 4), "ma20": round(ma20, 4)},
                     ))
         return signals
 
@@ -676,11 +681,22 @@ class EtfValuationExtractor(BaseSignalExtractor):
     - 综合分位 < 20% -> buy
     - 综合分位 > 80% -> sell
     - 20%~80% -> hold
+
+    NOTE (前瞻偏差修复): 本提取器在回测路径下返回空信号。原因：
+    1. fundamental_context 仅包含当前日期的 PE/PB/PS 百分位，
+       将其应用于历史所有日期构成前瞻偏差 (look-ahead bias)。
+    2. price_min/price_max 从全量历史取极值，早期信号使用了未来价格。
+
+    LLM agent 路径不受影响——估值数据通过 fundamental_context
+    注入 prompt 时仅用于当前日期，无前瞻偏差。
+
+    历史逐日 PE/PB/PS 数据存在于 IndexValuationRecordCache，
+    待接入信号提取管线后可恢复回测能力。
     """
 
     @property
     def mode(self) -> str:
-        return "full"
+        return "partial"
 
     @property
     def strategy_id(self) -> str:
@@ -691,70 +707,21 @@ class EtfValuationExtractor(BaseSignalExtractor):
         df: pd.DataFrame,
         context: Optional[Dict[str, Any]] = None,
     ) -> List[SignalResult]:
-        df = self._prepare(df)
-        valuation = self._extract_valuation(context)
-        if valuation is None:
-            logger.debug("[EtfValuation] %s: no valuation data in context, skipping", self.strategy_id)
-            return []
+        """Return empty signals — 本策略在回测路径下存在前瞻偏差，不可回测。
 
-        current = valuation.get("current", {})
-        percentiles = valuation.get("percentiles", {})
+        fundamental_context 仅提供当前日期的 PE/PB/PS 百分位，
+        OHLCV DataFrame 无法重建历史估值水平。将当前百分位应用于
+        历史日期属于前瞻偏差。
+
+        历史逐日估值数据存在于 IndexValuationRecordCache，
+        但尚未接入信号提取管线。待接入后可恢复回测能力。
+        """
         logger.debug(
-            "[EtfValuation] %s: index=%s, current_pe=%s, percentiles=%s",
+            "[EtfValuation] %s: strategy is non-backtestable "
+            "(look-ahead bias), returning empty signals",
             self.strategy_id,
-            valuation.get("index_name", "?"),
-            current.get("PE_TTM"),
-            {k: v.get("ALL", {}).get("percentile") for k, v in percentiles.items()},
         )
-
-        # Use current ALL-window percentiles to determine valuation regime.
-        # Since OHLCV data alone cannot reconstruct historical PE/PB/PS values,
-        # we compute a single composite percentile and use price levels to
-        # identify historically cheap/expensive zones for backtesting.
-        composite_pct = self._compute_composite_percentile(percentiles)
-        if composite_pct is None:
-            logger.debug("[EtfValuation] %s: no valid percentile data", self.strategy_id)
-            return []
-
-        # Use historical price range as proxy for valuation level:
-        # low prices ~ low valuation, high prices ~ high valuation
-        hist_close = df["close"].dropna()
-        price_min = float(hist_close.min())
-        price_max = float(hist_close.max())
-        if price_max == price_min:
-            return []
-
-        signals: List[SignalResult] = []
-        for i in range(21, len(df)):
-            close = float(df["close"].iloc[i])
-            # Price percentile within historical range
-            price_pct = (close - price_min) / (price_max - price_min) * 100
-
-            # Blend: 60% current valuation percentile + 40% price percentile
-            blended = 0.6 * composite_pct + 0.4 * price_pct
-
-            if blended < 20:
-                confidence = 0.5 + (20 - blended) / 20 * 0.4
-                signals.append(SignalResult(
-                    strategy_id="etf_valuation",
-                    signal_date=df["date"].iloc[i],
-                    signal_type="buy",
-                    entry_price=close,
-                    confidence=round(min(confidence, 0.9), 2),
-                    metadata={"composite_percentile": round(composite_pct, 1), "blended": round(blended, 1)},
-                ))
-            elif blended > 80:
-                confidence = 0.5 + (blended - 80) / 20 * 0.4
-                signals.append(SignalResult(
-                    strategy_id="etf_valuation",
-                    signal_date=df["date"].iloc[i],
-                    signal_type="sell",
-                    entry_price=close,
-                    confidence=round(min(confidence, 0.9), 2),
-                    metadata={"composite_percentile": round(composite_pct, 1), "blended": round(blended, 1)},
-                ))
-
-        return signals
+        return []
 
     @staticmethod
     def _compute_composite_percentile(percentiles: Dict[str, Any]) -> Optional[float]:

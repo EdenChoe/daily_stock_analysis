@@ -952,7 +952,7 @@ class AgentOrchestrator:
                 win_val = (s.get("win_rate_pct") or 0) / 100
                 composite = sharpe_val * 0.5 + win_val * 0.5
                 scored.append((composite, s))
-            scored.sort(reverse=True)
+            scored.sort(reverse=True, key=lambda x: x[0])
             top3 = scored[:3]
             if top3:
                 lines.append("")

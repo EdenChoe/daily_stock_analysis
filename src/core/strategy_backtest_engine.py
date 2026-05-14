@@ -4,6 +4,14 @@
 Applies strategy signal rules to historical OHLCV bars, then evaluates each
 generated buy signal against forward price bars using the existing
 ``BacktestEngine.evaluate_single``.
+
+Signal cooldown deduplication:
+After a buy signal, subsequent buy signals within ``signal_cooldown_days``
+trading days are suppressed. This prevents overlapping position entries,
+which would inflate signal count and correlate returns. The default cooldown
+equals ``eval_window_days`` (30 trading days by default), modeling the
+assumption that you hold for the entire evaluation window. Set to 0 to
+restore the old behavior of evaluating every signal independently.
 """
 
 from __future__ import annotations
@@ -37,8 +45,9 @@ _SIGNAL_TO_ADVICE = {
 class StrategyBacktestEngine:
     """Run per-strategy signal backtests on a stock's OHLCV history."""
 
-    def __init__(self, eval_window_days: int = 30, engine_version: str = "v1", neutral_band_pct: float = 2.0):
+    def __init__(self, eval_window_days: int = 30, engine_version: str = "v1", neutral_band_pct: float = 2.0, signal_cooldown_days: Optional[int] = None):
         self.eval_window_days = eval_window_days
+        self.signal_cooldown_days = signal_cooldown_days if signal_cooldown_days is not None else eval_window_days
         self.engine_version = engine_version
         self.config = EvaluationConfig(
             eval_window_days=eval_window_days,
@@ -76,6 +85,24 @@ class StrategyBacktestEngine:
         signals = extractor.extract_signals(df, context=fundamental_context)
         buy_signals = [s for s in signals if s.signal_type == "buy"]
 
+        # ── Signal cooldown deduplication ──
+        # After a buy signal, skip subsequent buy signals for signal_cooldown_days
+        # trading days. This prevents correlated returns from overlapping positions.
+        if self.signal_cooldown_days > 0 and buy_signals:
+            filtered = [buy_signals[0]]
+            for sig in buy_signals[1:]:
+                last_date = filtered[-1].signal_date
+                gap = (sig.signal_date - last_date).days
+                trading_days_gap = gap * 5 / 7
+                if trading_days_gap >= self.signal_cooldown_days:
+                    filtered.append(sig)
+            if len(filtered) < len(buy_signals):
+                logger.info(
+                    "[StrategyBacktest] %s %s: %d buy signals after cooldown dedup (cooldown=%d trading days)",
+                    code, strategy_id, len(filtered), self.signal_cooldown_days,
+                )
+            buy_signals = filtered
+
         logger.info(
             "[StrategyBacktest] %s %s: %d signals (%d buy) mode=%s",
             code, strategy_id, len(signals), len(buy_signals), extractor.mode,
@@ -110,10 +137,10 @@ class StrategyBacktestEngine:
                 direction_expected=evaluation.get("direction_expected"),
                 direction_correct=evaluation.get("direction_correct"),
                 outcome=evaluation.get("outcome"),
-                stop_loss=None,
-                take_profit=None,
-                hit_stop_loss=None,
-                hit_take_profit=None,
+                stop_loss=evaluation.get("stop_loss"),
+                take_profit=evaluation.get("take_profit"),
+                hit_stop_loss=evaluation.get("hit_stop_loss"),
+                hit_take_profit=evaluation.get("hit_take_profit"),
                 first_hit=evaluation.get("first_hit"),
                 first_hit_date=evaluation.get("first_hit_date"),
                 first_hit_trading_days=evaluation.get("first_hit_trading_days"),
@@ -143,6 +170,9 @@ class StrategyBacktestEngine:
             return None
         idx = int(date_col[mask].index[0])
 
+        # Compute ATR-based stop_loss / take_profit
+        stop_loss, take_profit = self._compute_targets(sig, df, idx)
+
         # Forward bars (next N trading days)
         forward_bars = df.iloc[idx + 1:idx + 1 + self.eval_window_days]
         if len(forward_bars) < self.eval_window_days:
@@ -171,10 +201,37 @@ class StrategyBacktestEngine:
             analysis_date=sig.signal_date,
             start_price=sig.entry_price,
             forward_bars=bar_list,
-            stop_loss=None,
-            take_profit=None,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
             config=self.config,
         )
+
+    @staticmethod
+    def _compute_targets(
+        sig: SignalResult,
+        df: pd.DataFrame,
+        idx: int,
+    ) -> tuple[Optional[float], Optional[float]]:
+        """Compute stop-loss and take-profit from ATR at signal date.
+
+        Uses ATR14 from the enriched DataFrame:
+        - stop_loss  = entry_price - 2 * ATR
+        - take_profit = entry_price + 3 * ATR  (1.5:1 reward/risk)
+
+        Returns (None, None) if ATR is unavailable.
+        """
+        atr_col = "ATR" if "ATR" in df.columns else None
+        if atr_col is None:
+            return None, None
+
+        atr_val = df[atr_col].iloc[idx]
+        if atr_val is None or (isinstance(atr_val, float) and atr_val != atr_val) or atr_val <= 0:
+            return None, None
+
+        atr_val = float(atr_val)
+        stop_loss = sig.entry_price - 2 * atr_val
+        take_profit = sig.entry_price + 3 * atr_val
+        return stop_loss, take_profit
 
     @staticmethod
     def _print_strategy_signals(

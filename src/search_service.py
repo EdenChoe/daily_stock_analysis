@@ -3171,13 +3171,13 @@ class SearchService:
             # 如果提供了关键词，直接使用关键词作为查询
             query = " ".join(focus_keywords)
         elif prefer_chinese:
-            query = f"{stock_name}{idx_q} {stock_code} 股票 最新消息"
+            query = f"{stock_name}{idx_q} {stock_code} 最新消息"
         elif is_foreign:
             # 港股/美股使用英文搜索关键词
             query = f"{stock_name}{idx_q} {stock_code} stock latest news"
         else:
             # 默认主查询：股票名称 + 核心关键词
-            query = f"{stock_name}{idx_q} {stock_code} 股票 最新消息"
+            query = f"{stock_name}{idx_q} {stock_code} 最新消息"
 
         logger.info(
             (

@@ -4,6 +4,13 @@
 
 ## 修改备忘
 
+- 改 `strategy_backtest_service.py` 时，必须同步检查：
+  1. `_compute_sharpe_for_strategy()` 的 `eval_window_days` 参数是否与调用方一致（持有期年化公式依赖此值）
+  2. `_compute_max_drawdown_for_strategy()` 是信号级权益曲线近似（接受日历时间重叠），非真实时间序列回撤
+  3. `get_all_summaries()` 返回的 `sharpe_ratio` 和 `max_drawdown_pct` 是实时计算（不存 DB），修改计算逻辑后旧查询自动生效
+  4. `get_all_summaries()` 被 orchestrator/executor 的 `_inject_strategy_backtest()` 消费，LLM 用 `sharpe×0.5 + win_rate×0.5` 排名策略
+- 改 `strategy_backtest_service.py` 新增/修改汇总指标时，必须同步更新 `docs/architecture/strategy-backtest.md` 的汇总指标章节
+- 改 `backtest_repo.py` 的 `save_results_batch()` 时，必须覆盖两条路径：(1) LLM-advice 回测（analysis_history_id NOT NULL），(2) 策略回测（analysis_history_id IS NULL，按 code+strategy+window+version 删除）
 - 改 `etf_valuation_service.py` 的算法时，必须同步更新 `docs/architecture/etf-valuation.md` 的方法论说明
 - 改 `etf_valuation_service.py` 的输入参数或输出字段时，必须同步检查：
   1. `src/schemas/report_schema.py` 中 `EtfValuationResult` 的字段定义
@@ -37,6 +44,8 @@
 
 ## 踩坑记录
 
+- **2026-05-14** — Sharpe Ratio 持有期时间尺度错配：`_compute_sharpe_for_strategy()` 将 30 天持有期收益当作日收益，使用 `r_f/252` 和 `√252`，虚高约 5.5 倍 → 根因：收益时间尺度与公式参数不匹配 → 正确做法：持有期无风险利率 `r_f×H/252`，年化因子 `√(252/H)`。Sharpe 和 max_drawdown 均为实时计算不存 DB，修复后无需重跑回测
+- **2026-05-14** — save_results_batch replace 对策略回测不生效：`replace_existing=True` 仅按 `analysis_history_id IN (non_null_ids)` 删除旧行，策略回测 id=NULL → 不匹配 → 旧行追加而非替换 → 根因：未覆盖 NULL-id 路径 → 正确做法：新增按 `(code, eval_window_days, engine_version, strategy_id)` 删除 analysis_history_id IS NULL 的旧行
 - **2026-05-10** — PE TTM 5Y 样本量不足导致伪分位值：部分指数成分股季度利润表数据稀疏，全年仅 ~6 个 PE 数据点，计算的百分位统计意义极弱，会误导 LLM 决策 → 根因：样本量小但百分位仍被计算 → 正确做法：`_compute_percentiles` 末尾增加 n<10 守卫，全量清空 `current_pe/pb/ps/roe` 和 `percentiles`，追加 error 说明
 - **2026-05-10** — `result.errors = errors` 覆盖 `_compute_percentileges` 已有 errors：在增加样本量守卫时，赋值语句覆盖了之前 append 的错误信息 → 根因：Python list 赋值是引用替换而非合并 → 正确做法：使用 `result.errors.extend(errors)` 或在对象构造后统一设置
 - **2026-05-08** — 索引估值从权重日期驱动改为 daily_basic 驱动：原来每天仅有 n=5 个数据点（5 个权重日期），改为使用 daily_basic 每日数据后 n≈1200 → 根因：权重数据稀疏 → 正确做法：新增 `IndexValuationRecordCache` 持久化记录缓存，`calculate()` 从权重日期驱动改为 daily_basic 驱动

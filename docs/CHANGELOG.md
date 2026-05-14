@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [修复] 策略回测前瞻偏差：EtfValuationExtractor 回测路径返回空信号，消除当前 PE/PB/PS 百分位应用于历史日期和全量价格极值的两重前瞻偏差；LLM agent 路径不受影响
+- [修复] 策略回测信号重叠膨胀：StrategyBacktestEngine 新增 signal_cooldown_days 冷却期去重（默认=eval_window_days=30交易日），防止趋势策略连续触发导致信号数和胜率虚高
+- [修复] Sharpe Ratio 时间尺度错配：_compute_sharpe_for_strategy() 修正持有期年化因子（sqrt(252/H)）和无风险利率（r_f*H/252），修复原实现将30天收益当作日收益导致的 ~5.5x 虚高
+- [修复] save_results_batch replace 对策略回测不生效：analysis_history_id=NULL 时按 (code, eval_window_days, engine_version, strategy_id) 删除旧行，force=True 重跑不再追加重复数据
+- [修复] BullTrend 卖出信号死代码：原 elif ma5<ma20 在 if ma5>=ma10>=ma20 内部永远 False，修正为检测 MA5 下穿 MA20 死叉触发卖出
+- [改进] 策略回测新增 ATR14 止损/止盈：_evaluate_signal() 计算 SL=entry-2×ATR / TP=entry+3×ATR（1.5:1 盈亏比），simulated_return_pct 反映风控退出收益，hit_stop_loss/hit_take_profit 从 evaluation dict 读取
 - [新功能] 监控每日自动刷新：`_ensure_fresh_baselines()` 每天开盘前检查报告日期，早于当天则自动触发分析（`max_workers=2`，不发通知）；`_refresh_stock_list()` 每日从 `.env` 重读 `MONITOR_STOCK_LIST`，增删标的免重启生效；刷新失败不阻断监控循环
 - [修复] 盘中监控开盘全量推送截断：新增 `_build_full_changes()` 在 `is_full_push=True` 时为所有基准报告标的构建 `SignalChange`（而非仅 `compute_diff()` 返回的变化标的），确保首推包含全部监控标的的完整快照表格；增量推送仍走 diff 逻辑不变
 - [修复] 一句话决策截断修复：`smart_truncate()` 函数替代字符级硬截断，在标点边界截断避免语义不完整（如"叠加20…"）；LLM prompt 字数限制从 30→50 字（Pipeline）/ 50→80 字（Agent）；后处理截断上限从 100→120 字；5 处截断点（`decision_agent.py`、`orchestrator.py`、`notification.py`×2、Jinja2 模板×2）全部统一使用 `smart_truncate`

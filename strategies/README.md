@@ -105,7 +105,7 @@ AGENT_SKILL_DIR=./my_skills
 | volume_breakout | trending_up | 放量突破形态 |
 | box_oscillation | sideways | 箱体震荡交易 |
 | shrink_pullback | trending_down / sideways | 缩量回踩确认 |
-| etf_valuation | any | ETF/指数估值分位分析 |
+| etf_valuation | any | ETF/指数估值分位分析（回测路径因前瞻偏差返回空信号，LLM 路径正常） |
 
 ## 未启用技能（可通过 .env 恢复）
 
@@ -118,12 +118,12 @@ AGENT_SKILL_DIR=./my_skills
 | emotion_cycle | sector_hot | sector_hot 状态从未检测到 |
 | dragon_head | sector_hot | 同上，短线投机策略不适合 ETF 分析 |
 | bottom_volume | trending_down | trending_down 状态未出现 |
-| one_yang_three_yin | 无 | YAML 未配置 market_regimes，路由永远无法匹配 |
 
 如需启用某个技能，只需在 `.env` 的 `AGENT_SKILLS` 中添加其名称，重启即可生效。
 
 ## Changelog
 
+- 2026-05-14 — etf_valuation 回测路径因前瞻偏差返回空信号（LLM 路径正常）；bull_trend 卖出信号修正（MA5 下穿 MA20 死叉）
 - 2026-05-08 — 通过 .env AGENT_SKILLS 控制策略加载，排除 6 个从未被调用的技能
 - 2026-05-04 — 新增 etf_valuation.yaml 估值策略配置
 - 2026-04-30 — 初始版本，支持 YAML 策略加载

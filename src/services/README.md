@@ -44,6 +44,7 @@ PE 采用**整体法 + TTM**：`PE = Σ(成分股总市值_元) / Σ(TTM净利�
 
 ## 已知陷阱
 
+- **Sharpe Ratio 持有期时间尺度**：`_compute_sharpe_for_strategy()` 已修正为持有期年化公式 `sqrt(252/H)` 和 `r_f*H/252`，但需注意 `simulated_return_pct` 是 H 天持有期收益（默认30天），非日收益 → 2026-05-14 修正
 - **PE TTM 分位点样本量不足**：部分指数成分股季度利润表数据稀疏，全年仅 ~6 个 PE 数据点，计算的百分位统计意义极弱。`_compute_percentiles` 末尾有 n<10 守卫，清空所有估值指标
 - **per-stock 去重**：在合并后的 DataFrame 上 `drop_duplicates(subset=['end_date'])` 会丢弃不同股票的同日期数据，必须按 `ts_code` 分组后各自去重
 - **look-ahead bias**：权重日期匹配必须对应财报期间，否则会使用未来数据计算分位点
@@ -53,6 +54,7 @@ PE 采用**整体法 + TTM**：`PE = Σ(成分股总市值_元) / Σ(TTM净利�
 
 ## Changelog
 
+- 2026-05-14 — strategy_backtest_service.py: _compute_sharpe_for_strategy() 修正持有期时间尺度（年化因子 sqrt(252/H)、无风险利率 r_f*H/252），修复原实现 ~5.5x 虚高；_compute_max_drawdown_for_strategy() 补充 docstring 说明信号级权益曲线近似；backtest_repo.py save_results_batch() 修复 replace_existing 对策略回测（analysis_history_id=NULL）不生效的问题
 - 2026-05-10 — `_compute_percentiles` 新增 PE_TTM 5Y 样本量守卫：n<10 时清空所有估值指标（PE/PB/PS/ROE=null, percentiles={}），标记为无效估值数据，防止稀疏数据产生的伪分位值误导 LLM 决策；修复 `result.errors = errors` 覆盖 `_compute_percentiles` 已有 errors 的 bug
 - 2026-05-08 — 新增 IndexValuationRecordCache 持久化记录缓存，calculate() 从权重日期驱动改为 daily_basic 驱动（n=5 → ~1200），支持增量计算
 - 2026-05-07 — PE 改为 TTM 季度去累计法，PB/PS 保持年度法；移除 1Y 分位窗口

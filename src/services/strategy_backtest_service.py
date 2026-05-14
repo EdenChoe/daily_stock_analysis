@@ -333,7 +333,16 @@ class StrategyBacktestService:
     def _compute_max_drawdown_for_strategy(
         self, code: str, strategy_id: str, eval_window_days: int, engine_version: str
     ) -> Optional[float]:
-        """Compute max drawdown from simulated returns for a strategy."""
+        """Compute max drawdown from simulated returns for a strategy.
+
+        Chains independent holding-period returns (each over eval_window_days)
+        into a signal-level equity curve (as if each signal were traded
+        sequentially) and computes peak-to-trough drawdown.
+
+        Known limitation: multiple signals may overlap in calendar time; this
+        sequential-chaining approximation is standard for strategy-level
+        ranking and remains an acceptable simplification.
+        """
         with self.db.get_session() as session:
             from src.storage import BacktestResult
             from sqlalchemy import select
@@ -376,7 +385,17 @@ class StrategyBacktestService:
     def _compute_sharpe_for_strategy(
         self, code: str, strategy_id: str, eval_window_days: int, engine_version: str, risk_free_rate: float = 0.02
     ) -> Optional[float]:
-        """Compute Sharpe ratio from simulated returns for a strategy."""
+        """Compute annualized Sharpe ratio from simulated holding-period returns.
+
+        ``simulated_return_pct`` represents a return over ``eval_window_days``
+        trading days (not a daily return), so we must adjust:
+        - the risk-free rate to match the holding period (r_f * H / 252), and
+        - the annualization factor to sqrt(252 / H) instead of sqrt(252).
+
+        Known limitation: signals may overlap in calendar time. The Sharpe
+        ratio treats them as independent observations, which is an accepted
+        approximation for strategy-level ranking.
+        """
         with self.db.get_session() as session:
             from src.storage import BacktestResult
             from sqlalchemy import select
@@ -398,11 +417,12 @@ class StrategyBacktestService:
             return None
 
         ret_array = np.array(returns) / 100
-        excess = ret_array - risk_free_rate / 252
+        hp_risk_free = risk_free_rate * eval_window_days / 252
+        excess = ret_array - hp_risk_free
         if excess.std() == 0:
             return None
 
-        sharpe = np.sqrt(252) * excess.mean() / excess.std()
+        sharpe = np.sqrt(252 / eval_window_days) * excess.mean() / excess.std()
         return round(sharpe, 2)
 
     def _summary_to_dict(self, summary: BacktestSummary) -> Dict[str, Any]:
