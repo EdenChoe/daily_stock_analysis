@@ -16,8 +16,8 @@
 - **信号源**：报告的结构化价位（`ideal_buy`/`stop_loss`/`take_profit` Float 列来自 `AnalysisHistory`）作为锚点，结合实时价格自行计算盘中信号；无结构化价位时回退报告顶层 `operation_advice`
 - **状态存储**：使用独立 SQLite 文件 `data/monitor_state.db`（非主库），含两张表——`monitor_signal_state`（信号快照）+ `monitor_daily_state`（每日全量推送记录）
 - **推送规则**：
-  - 每日首次运行 → 全量推送，标注"开盘全量推送"（按日期缓存，跨进程重启保持）
-  - 同日后续运行 → 仅盘中信号方向变化时推送，标注变化箭头
+  - **每日首次推送 → 全量推送**：`_build_full_changes()` 将当前信号全部构建为 `SignalChange`（`old_*` 置 `None`），通知渲染为完整快照表格而非 diff 箭头。首轮推送不限于信号变化的标的
+  - **同日后续推送 → 增量推送**：仅盘中信号方向变化时推送，标注变化箭头
 - **日期缓存**：`monitor_daily_state` 表记录每日全量推送状态，只在 `is_full_push and current_signals` 时记录（无基准报告不记录）
 - **盘中信号计算**：不直接沿用报告信号，用实时价格 vs 报告价位生成盘中信号
   - 空仓：价≤止损→HOLD，止损<价≤入场→BUY，入场<价≤目标→HOLD，价>目标→SELL
@@ -26,6 +26,8 @@
 - **排序**：可买 → 等待 → 止盈/止损（即 BUY → HOLD → SELL）
 - **市场感知**：通过 `get_open_markets_today()` 判断当日是否有市场开市；通过 `is_market_session_ended()` 判断所有监控标的市场是否已收盘；通过 `get_market_session_status()` 判断当前是否在交易时段。休市期休眠等待，下一交易时段自动恢复——循环永不主动退出；交易时段外不计算不推送
 - **启动方式**：仅通过 `python main.py --monitor` 启动，`MONITOR_ENABLED` 已移除，`MONITOR_STOCK_LIST` 仅配置监控列表不自动激活
+- **每日基准刷新**：`_ensure_fresh_baselines()` 在每天首次监控周期前自动检查各标的的最新分析报告，若报告日期早于当天则重新运行分析流水线（`max_workers=2`，不发通知），确保首推使用当日新鲜的结构化价位。刷新失败不阻断监控循环
+- **监控列表热更新**：`_refresh_stock_list()` 每日从 `.env` 重新读取 `MONITOR_STOCK_LIST`，新增/删减的标的在当天首轮自动生效，无需重启守护进程
 
 ## 已知陷阱
 
@@ -37,6 +39,7 @@
 
 ## Changelog
 
+- 2026-05-14 — 修复全量推送只推部分标的 bug：新增 `_build_full_changes()` 在 `is_full_push=True` 时为所有基准报告构建 `SignalChange`，不再依赖 `compute_diff()`（diff 仅用于增量推送）；新增 `_ensure_fresh_baselines()` 每日自动刷新过期分析报告（日历日期判断，每日最多一次，`max_workers=2`，失败不阻断）；新增 `_refresh_stock_list()` 每日从 `.env` 重新读取 `MONITOR_STOCK_LIST`，支持免重启热更新监控列表
 - 2026-05-13 — 移除 `MONITOR_ENABLED` 配置项和自动启用逻辑；监控模式仅通过 `--monitor` CLI 参数激活；`run_once()` 新增 `get_market_session_status()` 检查，非交易时段不计算不推送
 - 2026-05-12 — `run_loop()` 改为常驻守护循环：休市/非交易日时 `sleep` + `continue` 替代 `break`，永不主动退出，下一交易时段自动恢复；导入 `get_market_session_status` 支持按市场时段判断活跃状态
 - 2026-05-12 — 收盘停止修复：`run_loop()` 新增 `is_market_session_ended()` 检查，所有监控标的市场均已收盘后主动退出循环，不再空跑至午夜；`trading_calendar.py` 新增 `MARKET_SESSIONS` / `is_market_session_ended()` / `get_market_session_status()`

@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
-- [修复] 盘中监控休市后行为修正：`run_loop()` 改为常驻守护循环，休市/非交易日时只休眠不退出，下一交易时段自动恢复；`run_once()` 新增 `get_market_session_status()` 检查，交易时段外跳过计算和推送；`--monitor` 仅通过 CLI 参数激活，移除 `MONITOR_ENABLED` 配置项和自动启用逻辑
+- [新功能] 监控每日自动刷新：`_ensure_fresh_baselines()` 每天开盘前检查报告日期，早于当天则自动触发分析（`max_workers=2`，不发通知）；`_refresh_stock_list()` 每日从 `.env` 重读 `MONITOR_STOCK_LIST`，增删标的免重启生效；刷新失败不阻断监控循环
+- [修复] 盘中监控开盘全量推送截断：新增 `_build_full_changes()` 在 `is_full_push=True` 时为所有基准报告标的构建 `SignalChange`（而非仅 `compute_diff()` 返回的变化标的），确保首推包含全部监控标的的完整快照表格；增量推送仍走 diff 逻辑不变
 - [修复] 一句话决策截断修复：`smart_truncate()` 函数替代字符级硬截断，在标点边界截断避免语义不完整（如"叠加20…"）；LLM prompt 字数限制从 30→50 字（Pipeline）/ 50→80 字（Agent）；后处理截断上限从 100→120 字；5 处截断点（`decision_agent.py`、`orchestrator.py`、`notification.py`×2、Jinja2 模板×2）全部统一使用 `smart_truncate`
 - [改进] 失败标的统计前置：分析失败的标的从报告末尾移至统计行之后首屏展示，统计行增加 `⚠️失败:N` 标记和总数修正；`generate_dashboard_report`/`generate_brief_report`/`generate_wechat_dashboard` 和 Jinja2 模板均支持 `failed_items` 参数
 - [改进] 盘中信号命名区分：盘中信号使用 `可买/等待/止盈/止损`，与分析报告的 `买入/持有/卖出` 明确区分；SELL 根据原因（止盈/止损）自动选择展示标签；表头改为"盘中空仓/盘中持仓"

@@ -107,11 +107,17 @@ class MonitorService:
             today_str = datetime.now().strftime("%Y-%m-%d")
             self.tracker.mark_full_push_sent(today_str)
 
+        # Full push: include ALL monitored codes regardless of signal change.
+        # The diff (changes) is only for intra-session incremental pushes;
+        # the opening push must report every stock so users see a complete
+        # morning snapshot.
         if is_full_push:
+            full_changes = self._build_full_changes(current_signals)
             logger.info(
                 "Monitor: full push — %d codes, %d changes",
                 len(current_signals), len(changes),
             )
+            return full_changes, True
         elif changes:
             logger.info("Monitor: diff push — %d changes", len(changes))
         else:
@@ -127,6 +133,120 @@ class MonitorService:
         """Return True if today has NOT had a full push yet."""
         today_str = datetime.now().strftime("%Y-%m-%d")
         return not self.tracker.is_full_push_sent_today(today_str)
+
+    def _refresh_stock_list(self) -> None:
+        """Re-read MONITOR_STOCK_LIST from .env and update self.stock_codes.
+
+        Called once per calendar day so that edits to .env take effect
+        without restarting the daemon.  New codes are logged; removed codes
+        are silently dropped from subsequent cycles.
+        """
+        from src.config import Config
+
+        raw = Config._resolve_env_value(
+            'MONITOR_STOCK_LIST', default='', prefer_env_file=True,
+        )
+        new_codes = [
+            (c or "").strip().upper()
+            for c in (raw or "").split(",")
+            if (c or "").strip()
+        ]
+
+        old_set = set(self.stock_codes)
+        new_set = set(new_codes)
+
+        if new_set == old_set:
+            return
+
+        added = new_set - old_set
+        removed = old_set - new_set
+
+        logger.info(
+            "Monitor: stock list changed — +%s -%s → %d codes",
+            ",".join(sorted(added)) if added else "0",
+            ",".join(sorted(removed)) if removed else "0",
+            len(new_codes),
+        )
+        self.stock_codes = new_codes
+
+    def _ensure_fresh_baselines(self) -> None:
+        """Run analysis for stocks whose latest report predates today.
+
+        Called once per trading day before the first monitor cycle.  Guards:
+        - Runs at most once per calendar day (idempotent).
+        - Re-reads MONITOR_STOCK_LIST from .env each day so edits take effect
+          without restarting the daemon.
+        - Only refreshes stocks whose market is open today.
+        - Failures are logged but never crash the monitor loop.
+        """
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        if getattr(self, '_daily_refresh_done_for', '') == today_str:
+            return
+
+        # --- Re-read monitor list from env (picks up .env edits) ---
+        self._refresh_stock_list()
+
+        # Determine which markets are open today so we only refresh stocks
+        # that can actually be analysed right now.
+        open_markets = get_open_markets_today()
+
+        stale_codes: List[str] = []
+        for code in self.stock_codes:
+            market = get_market_for_stock(code)
+            if market is not None and market not in open_markets:
+                continue  # market closed today — no point refreshing yet
+
+            history = self.db.get_analysis_history(code=code, days=1, limit=1)
+            if not history:
+                stale_codes.append(code)
+                continue
+
+            created = getattr(history[0], 'created_at', None)
+            if created is None:
+                stale_codes.append(code)
+                continue
+
+            if isinstance(created, str):
+                created_date = created[:10]
+            else:
+                created_date = created.strftime("%Y-%m-%d")
+            if created_date < today_str:
+                stale_codes.append(code)
+
+        self._daily_refresh_done_for = today_str
+
+        if not stale_codes:
+            logger.debug("Monitor: daily refresh — all %d codes already fresh", len(self.stock_codes))
+            return
+
+        logger.info(
+            "Monitor: daily refresh — %d/%d codes need fresh analysis: %s",
+            len(stale_codes), len(self.stock_codes), ", ".join(stale_codes),
+        )
+
+        try:
+            from src.core.pipeline import StockAnalysisPipeline
+
+            pipeline = StockAnalysisPipeline(
+                config=self.config,
+                max_workers=2,
+            )
+            results = pipeline.run(
+                stock_codes=stale_codes,
+                send_notification=False,  # monitor handles the first push
+            )
+            success = len(results) if results else 0
+            failed = len(pipeline.failed_items) if pipeline.failed_items else 0
+            logger.info(
+                "Monitor: daily refresh complete — %d succeeded, %d failed",
+                success, failed,
+            )
+        except Exception as e:
+            logger.error(
+                "Monitor: daily refresh failed: %s. "
+                "Monitor will continue with existing baseline reports.",
+                e,
+            )
 
     def _load_baseline_reports(self) -> Dict[str, AnalysisResult]:
         """Load the latest AnalysisResult for each monitored code from DB.
@@ -194,6 +314,43 @@ class MonitorService:
             except Exception as e:
                 logger.warning("Monitor: failed to reconstruct result for %s: %s", code, e)
         return reports
+
+    def _build_full_changes(
+        self, current_signals: Dict[str, MonitorSignal]
+    ) -> List[SignalChange]:
+        """Build SignalChange entries for *every* code in current_signals.
+
+        Old signal values are set to None so the formatter renders a clean
+        snapshot table rather than diff arrows.  Used only for the first push
+        of the day (opening full push).
+        """
+        from src.monitor.signal_tracker import SignalChange
+
+        changes: List[SignalChange] = []
+        for code, sig in current_signals.items():
+            changes.append(
+                SignalChange(
+                    code=code,
+                    name=sig.name,
+                    old_no_position_signal=None,
+                    new_no_position_signal=sig.no_position_signal,
+                    old_has_position_signal=None,
+                    new_has_position_signal=sig.has_position_signal,
+                    current_price=sig.current_price,
+                    change_pct=sig.change_pct,
+                    analysis_summary=sig.analysis_summary,
+                    buy_reason=sig.buy_reason,
+                    report_operation_advice=sig.report_operation_advice,
+                    trend_prediction=sig.trend_prediction,
+                    no_position_text=sig.no_position_text,
+                    has_position_text=sig.has_position_text,
+                    ideal_buy=sig.ideal_buy,
+                    secondary_buy=sig.secondary_buy,
+                    stop_loss=sig.stop_loss,
+                    take_profit=sig.take_profit,
+                )
+            )
+        return changes
 
     def _build_current_signals(self, baseline: Dict[str, AnalysisResult]) -> Dict[str, MonitorSignal]:
         """Extract signals from baseline reports, enriching with real-time prices.
@@ -519,6 +676,12 @@ class MonitorService:
                 )
                 self._sleep_to_next_check(max(interval_minutes, 30))
                 continue
+
+            # Daily refresh: before the first cycle of each trading day,
+            # ensure every monitored stock has a baseline report created
+            # today.  If yesterday's report is still the latest, re-run
+            # analysis so the monitor pushes fresh structured levels.
+            self._ensure_fresh_baselines()
 
             changes, is_full = self.run_once()
 
